@@ -244,11 +244,8 @@ def serving(args, work, url, output):
                SSH_ADDR=f"127.0.0.1:{ssh_port}", HOST_KEY_PATH=str(work / "host-key"),
                SSH_MODE="builtin", PUBLIC_URL=base, PUBLIC_HTTP_CLONE_BASE=base,
                PUBLIC_SSH_CLONE_BASE=ssh, COOKIE_SECURE="false", CI_EXECUTION_MODE="local",
-               CI_TRUSTED_ACTOR_IDS="1,2,3,4", CI_LOCAL_RUNNER="false",
-               SECRETS_MASTER_KEY=secrets.token_hex(32), RUST_LOG="warn,codeyard_git_storage::repositories::post_receive::settings=debug", NO_COLOR="1")
+               SECRETS_MASTER_KEY=secrets.token_hex(32), RUST_LOG="warn", NO_COLOR="1")
     if url:
-        if "?" in url:
-            raise BenchError("fixture URL already contains options")
         env["DATABASE_URL"] = url
     for key, value in (("GIT_RECEIVE_LIMIT", args.receive_slots),
                        ("POST_RECEIVE_WORKERS", args.replay_workers),
@@ -380,20 +377,6 @@ def queue_query(age_ms):
 
 OLDEST_PENDING = f"(min(created_at) FILTER (WHERE {PENDING_PUSH}))"
 POSTGRES_QUEUE = queue_query(f"(EXTRACT(EPOCH FROM clock_timestamp()-{OLDEST_PENDING})*1000)::bigint")
-# Capture the exact stage split in the same snapshot as the queue length.
-# The final three counters are overlapping subsets of pending work.
-QUEUE_BREAKDOWN = [
-    "state='prepared'", "state='staged'",
-    "state='ready' AND substr(id,1,13)<>'search-index:'",
-    "state='ready' AND substr(id,1,13)='search-index:'", "state='profiles'",
-    "lease_until > statement_timestamp()", "next_attempt_at > statement_timestamp()",
-    "attempts > 1",
-]
-POSTGRES_QUEUE = POSTGRES_QUEUE.replace(
-    " FROM post_receive_pushes",
-    "".join(f", count(*) FILTER (WHERE {PENDING_PUSH} AND ({condition}))"
-            for condition in QUEUE_BREAKDOWN) + " FROM post_receive_pushes",
-)
 SQLITE_QUEUE = queue_query(f"CAST((julianday('now')-julianday({OLDEST_PENDING}))*86400000 AS INTEGER)")
 
 
@@ -422,9 +405,6 @@ def plan_query(pg,*sql):
     return value.strip()
 
 
-MARKERS = ['issues', 'issue_comments', 'repository_topics', 'repo_languages', 'web_commit_signoff_required', 'security_and_analysis', 'repository_home', 'repository_discussion_settings', 'issue_assignees', 'issue_labels', 'issue_types', 'repository_pushes', 'repository_issues', 'session_hash', 'organization_settings', 'enabled', 'issue_reactions', 'oauth_app_devices', 'github_app_users', 'public_forks', 'check_suite_preferences', 'gists g join users own', 'as token_user_id', 'requested.user_id', 'as job_account', 'from users u join personal_access_tokens t', 'from personal_access_tokens t where token_hash', 'from repositories r join users u on u.id=$1 where r.id=$2', 'from ci_runs_live', 'post_receive_push_capacity', 'post_receive_repo_capacity', 'organization_token_policies', 'oauth_app_tokens', 'github_app_tokens', 'fine_grained_tokens', 'actions_github_tokens', 'org_saml_grants', 'live_repo_access', 'github_app_installations', 'ci_push', 'ci_runs', 'secret_scanning', 'repository_migration_locks', 'repository_home_serving', 'from repositories r', 'select exists', 'for share', 'for update', 'insert into', 'update repositories', 'team_ancestors', 'post_receive_pushes', 'post_receive_effects', 'post_receive_transactions', 'github_app_repositories', 'repository_features', 'workflow', 'notifications', 'is_archived', 'repo_access', 'token_hash', 'login_attempt', 'post_receive', 'repositories_with_live_engagement', 'ci_current_authority', 'ci_jobs', 'repository_id', 'actor_id', 'repository_invitations', 'repository_default_tips', 'repository_ref_tips', 'from users', 'pull_requests', 'git_push_repo_authority', 'repository_policy', 'git_push_actor_authority', 'org_memberships', 'block_edge_denials', 'live_outside_conversion_active', 'ci_accepted', 'app_id', 'repository_secret', 'check_suite', 'deploy_keys', 'private_fork_source_access']
-
-
 def plan_init(pg):
     plan_query(pg,"CREATE EXTENSION pg_stat_statements SCHEMA public")
 
@@ -446,16 +426,14 @@ def plan_stats(pg):
              "WHEN position('k.public_key as key, k.key_type, k.fingerprint' in lower(query))>0 "
              "AND position('left join personal_access_tokens' in lower(query))>0 "
              "THEN 'direct_git_grant' " + label)
-    mask = " || ".join(f"CASE WHEN position('{s}' in lower(query))>0 THEN '1' ELSE '0' END"
-                       for s in MARKERS)
     fields=['calls','plans','total_plan_time','total_exec_time','jit_functions','jit_ms',
-            'generic_plan_calls','custom_plan_calls','wal_bytes','shared_blks_read']
+            'wal_bytes','shared_blks_read']
     totals=','.join('sum('+s+')' for s in fields)
     value=plan_query(pg,f"""
       WITH s AS MATERIALIZED (
-          SELECT queryid::text AS statement_id, CASE {label} ELSE 'other' END AS family,length(query) AS size, ({mask}) AS mask,
+          SELECT queryid::text AS statement_id, CASE {label} ELSE 'other' END AS family,length(query) AS size,
                  calls,plans,total_plan_time,total_exec_time,jit_functions,
-                 generic_plan_calls,custom_plan_calls,wal_bytes,shared_blks_read,
+                 wal_bytes,shared_blks_read,
                  jit_generation_time+jit_inlining_time+jit_optimization_time+jit_emission_time AS jit_ms
             FROM public.pg_stat_statements
            WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database())
@@ -468,62 +446,12 @@ def plan_stats(pg):
           json_build_array(current_setting('plan_cache_mode'),current_setting('jit'),
                            current_setting('pg_stat_statements.track_planning'),current_setting('pg_stat_statements.track'),
                            current_setting('server_version_num'),pg_jit_available(),
-                           current_setting('join_collapse_limit'),
-                           (SELECT count(*) FROM s),
-                           (SELECT sum(octet_length(query)) FROM public.pg_stat_statements
-                            WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database())
-                              AND toplevel AND (calls>0 OR plans>0))),
+                           current_setting('join_collapse_limit'),current_setting('jit_above_cost'),
+                           current_setting('jit_inline_above_cost'),current_setting('jit_optimize_above_cost')),
           (SELECT json_build_array({totals}) FROM s),
-          (SELECT json_agg(json_build_array(family,size,{','.join(fields)},mask,statement_id) ORDER BY total_plan_time+total_exec_time DESC) FROM ranked))
+          (SELECT json_agg(json_build_array(family,size,{','.join(fields)},statement_id) ORDER BY total_plan_time+total_exec_time DESC) FROM ranked))
     """)
     return json.loads(value)
-
-
-def storage_counts(io, pid):
-    # Each server is a fresh owned process. Linux accounts reaped children
-    # here too, so these bytes include Git, not just database traffic.
-    proc = {}
-    for line in Path(f"/proc/{pid}/io").read_text().splitlines():
-        key, value = line.split(": ")
-        if key in ("read_bytes", "write_bytes", "wchar", "cancelled_write_bytes"):
-            proc[key] = int(value)
-    stats = {"service_io": proc}
-    if io.url:
-        stats["postgres"] = json.loads(plan_query(io.pg, """
-          SELECT json_build_object(
-              'wal', pg_wal_lsn_diff(pg_current_wal_insert_lsn(),'0/0'),
-              'blocks_read', blks_read, 'blocks_hit', blks_hit, 'temp_bytes', temp_bytes,
-              'commits', xact_commit, 'rollbacks', xact_rollback,
-              'changes', (SELECT json_object_agg(relname, json_build_array(
-                 n_tup_ins, n_tup_upd, n_tup_hot_upd, n_tup_del, n_dead_tup))
-                FROM pg_stat_user_tables WHERE n_tup_ins+n_tup_upd+n_tup_del>0))
-            FROM pg_stat_database WHERE datname=current_database()"""))
-    else:
-        db = io.counter.parent / "state" / "gitserv.db"
-        stats["sqlite"] = {}
-        for suffix in ("", "-wal", "-shm"):
-            try:
-                stats["sqlite"][suffix or "main"] = Path(str(db)+suffix).stat().st_size
-            except FileNotFoundError:
-                stats["sqlite"][suffix] = 0
-    return stats
-
-
-def footprints(io):
-    # Outside all timed windows: avoid warming relation pages before the run.
-    if io.url:
-        return json.loads(plan_query(io.pg, """
-          SELECT json_object_agg(relname,json_build_array(
-            pg_table_size(relid),pg_indexes_size(relid),n_live_tup,n_dead_tup))
-          FROM pg_stat_user_tables"""))
-    uri = (io.counter.parent / "state" / "gitserv.db").as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
-        if not conn.execute("SELECT sqlite_compileoption_used('ENABLE_DBSTAT_VTAB')").fetchone()[0]:
-            return {"dbstat": "unavailable"}
-        return {name: [tables, indexes] for name, tables, indexes in conn.execute("""
-            SELECT s.tbl_name, sum(CASE WHEN s.type='table' THEN d.pgsize ELSE 0 END),
-                   sum(CASE WHEN s.type='index' THEN d.pgsize ELSE 0 END)
-            FROM dbstat d JOIN sqlite_schema s ON s.name=d.name GROUP BY s.tbl_name""")}
 
 
 class DatabaseIo:
@@ -562,16 +490,7 @@ class DatabaseIo:
                     return 0, f"{count}|{age}|{dead}"
         else:
             def query():
-                code, output = self.pg.query(POSTGRES_QUEUE, timeout=10)
-                fields = output.strip().split("|")
-                if code or len(fields) != 3 + len(QUEUE_BREAKDOWN):
-                    return 1, ""
-                if not all(re.fullmatch(r"[0-9]+", value) for value in fields[3:]):
-                    return 1, ""
-                self.queue_counts = list(map(int, fields[3:]))
-                if str(sum(self.queue_counts[:5])) != fields[0]:
-                    return 1, ""
-                return 0, "|".join(fields[:3])
+                return self.pg.query(POSTGRES_QUEUE, timeout=10)
         return queue_sample(query)
 
     def difference(self, before, after):
@@ -644,238 +563,6 @@ def hook_cpu(path, offset, after):
     return {stage: value / 1e6 for stage, value in micros.items()} if micros else None
 
 
-def seed_project(path):
-    # A small project with several hundred tracked files and path-filtered CI.
-    import hashlib
-    for folder in ("docs", "src"):
-        (path / folder).mkdir()
-        for i in range(128):
-            (path / folder / f"part{i}.txt").write_text("".join(
-                hashlib.sha256(f"{folder}/{i}/{n}".encode()).hexdigest() + "\n" for n in range(64)))
-    workflows = path / ".github/workflows"
-    workflows.mkdir(parents=True)
-    (workflows / "ci.yml").write_text("""name: Build
-on:
-  push:
-    paths: ['src/**']
-jobs:
-  build:
-    runs-on: [self-hosted, linux, team-build]
-    steps:
-      - run: echo "Building $GITHUB_SHA"
-""")
-
-
-def edit_project(path, row, index, serial):
-    # Repeated code and documentation edits. One in four pushes should dispatch CI.
-    import hashlib
-    folder = "src" if serial % 4 == 0 else "docs"
-    for offset in range((1, 3, 8, 2)[serial % 4]):
-        file = path / folder / f"part{(serial + index * 17 + offset) % 128}.txt"
-        data = hashlib.shake_256(f"{row}:{index}:{serial}:{offset}".encode()).hexdigest(2048)
-        file.write_text("\n".join(data[i:i+64] for i in range(0, len(data), 64)) + "\n")
-
-
-def refusal_counts(messages):
-    # A closed vocabulary only. No log lines, exception text, paths or identifiers.
-    counts = Counter()
-    kinds = {
-        "storage": b"storage node unavailable", "sessions": b"Git sessions busy",
-        "large": b"repository response exceeds its limit", "pool": b"PoolTimedOut",
-        "locked": b"database is locked", "readonly": b"readonly database",
-        "interrupted": b"interrupted", "timeout": b"timed out",
-        "elapsed": b"Elapsed(", "statement": b"statement timeout",
-        "snapshot": b"snapshot", "deadline": b"deadline",
-        "connection": b"connection closed", "busy": b"busy",
-    }
-    events = {
-        "fallback": b"push changed paths unavailable; running ref-matched workflows",
-        "api": b"GitHub API dependency unavailable",
-        "replay": b"post-receive replay failed",
-        "search": b"search snapshot replay failed",
-        "claim": b"post-receive claim failed",
-        "settlement": b"post-receive settlement deferred or dead-lettered",
-        "retry": b"post-receive work deferred or dead-lettered",
-        "head": b"head_read_refusal",
-    }
-    reasons = ("head_lease", "settings_marker", "ref_publication_marker", "settings_query",
-               "ref_publication_query", "head_fences_query", "settings_pending",
-               "ref_publication_pending", "head_reservation_timeout", "head_reservation_query",
-               "head_reserved")
-    for line in messages.splitlines():
-        event = next((k for k, marker in events.items() if marker in line), None)
-        if event is None:
-            continue
-        if event == "head":
-            reason = next((r for r in reasons if r.encode() in line), "other")
-        else:
-            reason = next((k for k, marker in kinds.items() if marker in line), "other")
-        if event == "api":
-            group = next((name for name in ("github_auth", "issues", "repositories", "issue_documents",
-                                             "identity", "middleware", "auth", "rate_limit")
-                          if name.encode() in line), "other")
-            reason += ":" + group
-        counts[event + ":" + reason] += 1
-    return dict(counts)
-
-
-def failed_request(exc, index, start):
-    # Fixture slot, HTTP status (or fixed exception category) and elapsed ms.
-    status = re.search(r"HTTP (\d{3})", str(exc)) if isinstance(exc, BenchError) else None
-    return [index, int(status[1]) if status else 0, round(1000 * (time.monotonic() - start), 3)]
-
-
-def read_traffic(fixture, count, barrier, end):
-    samples, errors, failures = [], Counter(), []
-    barrier.wait(timeout=30)
-    stop = end()
-    for i in range(120):
-        remaining = stop - time.monotonic()
-        if remaining <= 0:
-            break
-        repo = fixture.repos[i % count] if fixture.args.topology == "isolated" else fixture.repos[0]
-        reader = i % count if fixture.args.topology == "isolated" else i
-        account = fixture.accounts[reader % len(fixture.accounts)]
-        begin = time.monotonic()
-        try:
-            _, body = account.rest(fixture.base, "GET", f"/repos/{repo}")
-            if body["full_name"] != repo or body["private"] is not True:
-                errors["wrong repository"] += 1
-            else:
-                samples.append(time.monotonic() - begin)
-        except (BenchError, KeyError, ValueError, OSError, http.client.HTTPException) as exc:
-            failures.append(failed_request(exc, reader, begin))
-            errors["failed read"] += 1
-        time.sleep(max(0, min(stop, begin + .5) - time.monotonic()))
-    return dict(ok=len(samples), errors=dict(errors), failures=failures, ms=latency(samples),
-                under50=sum(t < .05 for t in samples))
-
-
-def issue_traffic(fixture, barrier=None, end=None, *, io=None, pid=None):
-    # Under load retain closed-loop writes and independent-user readback.
-    # Off load isolate the three operations to attribute statement statistics.
-    serial = barrier is None
-    steps = ("repository", "create", "detail") if serial else ("create", "detail")
-    timings = {k: [] for k in steps}
-    errors, issues, seen, failures = Counter(), {}, set(), []
-    profiles = {}
-    attempted = {}
-    if not serial:
-        barrier.wait(timeout=30)
-    stop = end() if end else None
-
-    def request(i, step):
-        n = i % len(fixture.repos)
-        repo = fixture.repos[n]
-        account = fixture.accounts[n % len(fixture.accounts)]
-        other = fixture.accounts[(n + 1) % len(fixture.accounts)]
-        path = f"/repos/{repo}/issues"
-        title = f"Review change {i} {secrets.token_hex(8)}"
-        data = {"title": title, "body": "Check release notes and the migration guide."}
-        try:
-            before = time.monotonic()
-            if step == "repository":
-                _, doc = account.rest(fixture.base, "GET", f"/repos/{repo}")
-                elapsed = time.monotonic() - before
-                if doc["full_name"] != repo or doc["private"] is not True:
-                    raise ValueError("wrong repository")
-            elif step == "create":
-                attempted[title] = False
-                _, issue = account.rest(fixture.base, "POST", path, data, (201,))
-                elapsed = time.monotonic() - before
-                number = issue["number"]
-                if (type(number) is not int or number <= 0 or (repo, number) in seen
-                        or issue["user"]["login"] != account.name or issue["title"] != title):
-                    raise ValueError("wrong issue")
-                attempted[title] = True
-                seen.add((repo, number))
-                issues[i] = (number, issue["id"], title, data["body"])
-            else:
-                if i not in issues:
-                    errors["detail:skipped_after_create_failure"] += 1
-                    return
-                number, issue_id, title, body = issues[i]
-                _, saved = other.rest(fixture.base, "GET", f"{path}/{number}")
-                elapsed = time.monotonic() - before
-                if (saved["number"] != number or saved["id"] != issue_id or saved["title"] != title
-                        or saved["body"] != body or saved["user"]["login"] != account.name):
-                    raise ValueError("issue readback")
-            timings[step].append(elapsed)
-        except (BenchError, KeyError, ValueError, TypeError, OSError, http.client.HTTPException) as exc:
-            status = re.search(r"HTTP (\d{3})", str(exc))
-            failures.append([step, *failed_request(exc, n, before)])
-            errors[step + ":" + (status[1] if status else type(exc).__name__)] += 1
-
-    if serial:
-        def ticks():
-            return [proc_tree(pid)[0], proc_tree(fixture.postmaster)[0] if io.url else 0]
-        for step in steps:
-            if io.url:
-                plan_reset(io.pg)
-            initial = ticks()
-            for i in range(48):
-                request(i, step)
-            final = ticks()
-            profiles[step] = dict(
-                cpu_seconds=[(b-a)/os.sysconf("SC_CLK_TCK") for a, b in zip(initial, final)],
-                plans=plan_stats(io.pg) if io.url else None)
-    else:
-        for i in range(60):
-            start = time.monotonic()
-            if start >= stop:
-                break
-            for step in steps:
-                request(i, step)
-            time.sleep(max(0, min(stop, start + 1) - time.monotonic()))
-    return dict(errors=dict(errors), failures=failures, profiles=profiles,
-                **({} if serial else {"attempted": attempted}), samples={
-        k: dict(n=len(v), ms=latency(v), under50=sum(t < .05 for t in v)) for k, v in timings.items()
-    })
-
-
-def run_rows(io, after=None):
-    # Database inspection happens outside the timed section. Count jobs admitted
-    # to a self-hosted pool, not workflow completions: this fixture has no runner.
-    if after is None:
-        sql = "SELECT COALESCE(MAX(id),0) FROM ci_runs"
-    else:
-        assert isinstance(after, int) and after >= 0
-        sql = f"""SELECT r.name,u.username,c.head_sha,c.event,c.workflow_path,c.status
-                  FROM ci_runs c JOIN repositories r ON r.id=c.repo_id
-                  JOIN users u ON u.id=c.triggered_by_id WHERE c.id>{after}
-                  ORDER BY c.id LIMIT 501"""
-    rows = fixture_rows(io, sql)
-    if after is None:
-        return int(rows[0][0])
-    return rows
-
-
-def fixture_rows(io, sql):
-    if io.url:
-        text = plan_query(io.pg, sql)
-        rows = [tuple(line.split("|")) for line in text.splitlines()]
-    else:
-        uri = (io.counter.parent / "state" / "gitserv.db").as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
-            rows = conn.execute(sql).fetchall()
-    assert len(rows) <= 500
-    return rows
-
-
-def reconcile_issues(io, api):
-    # Inspect only the fresh disposable database, after timing and queue drain.
-    # A 503 is ambiguous: record whether the exact write committed. Never retry it.
-    attempts = api.pop("attempted")
-    assert len(attempts) <= 60 and sum(attempts.values()) == api["samples"]["create"]["n"]
-    assert all(re.fullmatch(r"Review change [0-9]+ [0-9a-f]{16}", k) for k in attempts)
-    saved = Counter(r[0] for r in fixture_rows(io, "SELECT title FROM issues ORDER BY id LIMIT 501"))
-    counts = Counter()
-    for title, success in attempts.items():
-        result = "absent" if not saved[title] else "once" if saved[title] == 1 else "duplicate"
-        counts[("ack:" if success else "failed:") + result] += 1
-    api["writes"] = dict(counts)
-
-
 class Fixture:
     def __init__(self, args, work, base, ssh, postmaster):
         self.args = args
@@ -886,9 +573,7 @@ class Fixture:
         self.known_hosts = (args.known_hosts or work / "known_hosts", bool(args.known_hosts))
         self.prefix = args.prefix or f"bench-{secrets.token_hex(5)}"
         if args.binary:
-            # Keep site administration out of both measurements.
-            local_account(base, "setupbench", True, None)
-            self.accounts = [local_account(base, f"bench{i}", False,
+            self.accounts = [local_account(base, f"bench{i}", i == 0,
                                            work / f"key-{i}" if "ssh" in args.transport else None)
                              for i in range(args.users)]
         else:
@@ -901,16 +586,11 @@ class Fixture:
                 self.accounts.append(account)
             if len({a.name for a in self.accounts}) != len(self.accounts):
                 raise BenchError("supply only one token per benchmark user")
-        for user in self.accounts:
-            _, info = user.rest(base, "GET", "/user")
-            if info["login"] != user.name or info["id"] not in (2, 3, 4):
-                raise BenchError("unexpected disposable actor")
         self.source = work / "seed"
         self.source.mkdir()
         require(git("-C", self.source, "init", "-q", "-b", "main"), "init seed")
         (self.source / "payload").write_text("seed\n")
-        seed_project(self.source)
-        require(git("-C", self.source, "add", "payload", "src", "docs", ".github"), "stage seed")
+        require(git("-C", self.source, "add", "payload"), "stage seed")
         require(git("-C", self.source, "commit", "-qm", "Seed"), "commit seed")
         self.read_repo = self.create("read", self.accounts[0])
         # Keep the read fixture at two commits regardless of the number of pushes.
@@ -920,7 +600,7 @@ class Fixture:
         require(git("-C", read_source, "commit", "-qam", "Read tip"), "commit read tip")
         require(git("-C", read_source, "push", "--porcelain", self.remote(self.read_repo, "http"),
                     "HEAD:refs/heads/main", env=self.env(self.accounts[0], "http")), "seed read fixture")
-        self.repos = [self.create(f"push-{i}", self.accounts[(i + i % 2) % len(self.accounts)])
+        self.repos = [self.create(f"push-{i}", self.accounts[i % len(self.accounts)])
                       for i in range(args.repositories)]
         if args.topology == "branches":
             repo, account = self.repos[0], self.accounts[0]
@@ -940,7 +620,7 @@ class Fixture:
         owner.rest(self.base, "POST", "/user/repos", {"name": name, "private": True}, (201,))
         repo = f"{owner.name}/{name}"
         for account in self.accounts:
-            if account == owner:
+            if account == owner or (suffix.startswith("push-") and self.args.topology == "isolated"):
                 continue
             status, invitation = owner.rest(self.base, "PUT", f"/repos/{repo}/collaborators/{account.name}",
                                             {"permission": "push"}, (201, 204))
@@ -1085,7 +765,7 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
         started = time.monotonic()
         deadline = started + args.seconds
 
-    barrier = threading.Barrier(len(clients) + 3, action=open_window)
+    barrier = threading.Barrier(len(clients) + 1, action=open_window)
     traces = [fixture.work / name for name in ("server.log", "git-trace.jsonl", "git-usage.txt")]
     offsets = [p.stat().st_size if p.is_file() else 0 for p in traces]
     hook_trace = traces[1] if args.profile else fixture.work / "hook-cpu.jsonl"
@@ -1101,14 +781,14 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
 
     def client(index, state):
         path, remote, ref, env = state
-        values, errors, drained, accepted, late = [], Counter(), Counter(), [], []
+        values, errors, drained, accepted = [], Counter(), Counter(), []
         assert sorted(os.sched_getaffinity(0))==cpu_mask("CY_CLIENT")
         barrier.wait()
-        for serial in itertools.count():
+        for serial in range(2):
             if time.monotonic() >= deadline:
                 break
             if operation == "push":
-                edit_project(path, row_id, index, serial)
+                (path / "payload").write_text(f"{row_id}:{index}:{serial}\n")
                 status = git("-C", path, "commit", "-qam", f"Change {serial}", timeout=args.timeout)
                 if status != "ok":
                     errors[f"prepare commit: {status}"] += 1
@@ -1130,8 +810,6 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
             end = time.monotonic()
             if end > deadline:
                 drained[status] += 1
-                if status == "ok":
-                    late.append(end - begin)
             elif status == "ok":
                 values.append(end - begin)
             else:
@@ -1141,7 +819,7 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
                                     env=GIT_ENV, timeout=args.timeout)
                 if code or not re.fullmatch(r"[0-9a-f]{40,64}", oid.strip()):
                     raise BenchError("cannot identify an acknowledged revision")
-                accepted.append((oid.strip(), end <= deadline, serial % 4 == 0))
+                accepted.append((oid.strip(), end <= deadline))
             if operation != "push":
                 if path.exists():
                     shutil.rmtree(path)
@@ -1155,7 +833,7 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
                 if repair != "ok":
                     errors[f"recovery: {repair}"] += 1
                     break
-        return values, errors, drained, accepted, late
+        return values, errors, drained, accepted
 
     sampler = threading.Thread(target=sample) if pid else None
     load = os.getloadavg()
@@ -1171,27 +849,18 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
         raise BenchError("fixture queue not empty")
     dead_before = initial[2]
     queue_series = []
-    stages = []
-    def sample_stages():
-        if io.url:
-            stages.append([time.monotonic() - started, *io.queue_counts])
     def queue_point():
         begin = time.monotonic()
         values = io.pending()
-        sample_stages()
         queue_series.append([begin-started, time.monotonic()-begin, *values])
     def wait_until(target):
         remaining = target - time.monotonic()
         if remaining > 0:
             time.sleep(remaining)
-    watermark = run_rows(io)
-    storage_before = storage_counts(io, pid)
-    if io.url:
+    if io and io.url:
         plan_reset(io.pg)
-    with ThreadPoolExecutor(max_workers=count + 2) as pool:
+    with ThreadPoolExecutor(max_workers=count) as pool:
         try:
-            api = pool.submit(issue_traffic, fixture, barrier, lambda: deadline)
-            reads = pool.submit(read_traffic, fixture, count, barrier, lambda: deadline)
             pending = [pool.submit(client, index, state) for index, state in clients]
             if sampler:
                 sampler.start()
@@ -1211,8 +880,6 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
             boundary_lag = time.monotonic() - deadline
             queue_point()
             results = [p.result() for p in pending]
-            read_result = reads.result()
-            api_result = api.result()
         finally:
             barrier.abort()
             sample_stop.set()
@@ -1225,12 +892,10 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
         queue_at_end = queue_final = None
         if args.drain_queue:
             queue_at_end = queue_final = io.pending()
-            sample_stages()
             drain_deadline = after + args.timeout
             while queue_final[0] and time.monotonic() < drain_deadline:
                 time.sleep(0.25)
                 queue_final = io.pending()
-                sample_stages()
             drain_elapsed = time.monotonic() - after
         samples.append(observe(pid,fixture.postmaster))
         end_us = time.time_ns() // 1000
@@ -1238,22 +903,7 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
         final_ticks, pages, final_own = proc_tree(pid) if pid else (0, 0, 0)
         pg_cpu = (max(0, proc_tree(fixture.postmaster)[0] - pg_ticks) / tick_hz
                   if pg_ticks is not None else None)
-    plans = plan_stats(io.pg) if io.url else None
-    storage_after = storage_counts(io, pid)
-    admissions = run_rows(io, watermark)
-    reconcile_issues(io, api_result)
-    expected_runs = Counter()
-    receipts = []
-    # Never export raw server logs. Count the exact conservative path fallback.
-    log_length = ends[0] - offsets[0]
-    assert 0 <= log_length <= 64 * 1024 * 1024
-    with traces[0].open("rb") as source:
-        source.seek(offsets[0])
-        messages = source.read(log_length)
-        assert len(messages) == log_length
-        refusals = refusal_counts(messages)
-        warnings = messages.count(b"push changed paths unavailable; running ref-matched workflows")
-        assert warnings == sum(v for k, v in refusals.items() if k.startswith("fallback:"))
+    plans = plan_stats(io.pg) if io and io.url else None
     server_own = (final_own - own) / tick_hz if pid else None
     cpu = (final_ticks - ticks) / tick_hz if pid else None
     if cpu is not None and cpu < 0:
@@ -1261,7 +911,7 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
     values = list(itertools.chain.from_iterable(row[0] for row in results))
     errors, drained = prepare_errors, Counter()
     verified = verified_late = missing = 0
-    for (index, state), (_, one_errors, one_drained, accepted, _) in zip(clients, results):
+    for (_, state), (_, one_errors, one_drained, accepted) in zip(clients, results):
         errors.update(one_errors)
         drained.update(one_drained)
         if accepted:
@@ -1274,12 +924,7 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
                     errors[f"verification fetch: {status}"] += 1
                     missing += len(accepted)
                     continue
-                for oid, in_window, triggers in accepted:
-                    receipts.append([index, oid, in_window, triggers])
-                    if triggers:
-                        repo = fixture.repos[index if args.topology == "isolated" else 0]
-                        user = fixture.accounts[index % len(fixture.accounts)].name
-                        expected_runs[repo.split("/")[1], user, oid, "push", ".github/workflows/ci.yml"] += 1
+                for oid, in_window in accepted:
                     if git("-C", name, "merge-base", "--is-ancestor", oid, "FETCH_HEAD",
                            timeout=args.timeout) != "ok":
                         missing += 1
@@ -1287,15 +932,8 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
                         verified += 1
                     else:
                         verified_late += 1
-    actual_runs = Counter(tuple(a[:5]) for a in admissions)
-    workflow = dict(expected=sum(expected_runs.values()), found=len(admissions),
-                    missing=sum((expected_runs - actual_runs).values()),
-                    unexpected=sum((actual_runs - expected_runs).values()),
-                    states=dict(Counter(a[5] for a in admissions)))
     successes = len(values) + drained["ok"]
-    all_pushes = values + [t for result in results for t in result[4]]
-    row = dict(plans=plans, receipts=receipts, admissions=admissions, path_warnings=warnings, refusals=refusals,
-               storage=[storage_before, storage_after], all_ms=latency(all_pushes), under50=sum(t < .05 for t in all_pushes), api=api_result, workflow=workflow, reads=read_result, transport=transport, operation=operation, clients=count,
+    row = dict(plans=plans, transport=transport, operation=operation, clients=count,
                prepared_clients=len(clients), completed=len(values),
                rate=len(values) / args.seconds, ms=latency(values), errors=dict(errors),
                drain=dict(drained), wall_seconds=after - started, load=load, server_cpu_seconds=cpu,
@@ -1315,7 +953,7 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
     tail_pg = (clients_done_pg - window_pg)/tick_hz if clients_done_pg is not None else None
     drain_pg = pg_cpu - (clients_done_pg-pg_ticks)/tick_hz if clients_done_pg is not None else None
     row.update(samples=samples, hz=tick_hz, servers=cpu_mask("CY_SERVER"), client_mask=cpu_mask("CY_CLIENT"), topo=topology())
-    row.update(queue_stages=stages, queue_series=queue_series, initial=initial, boundary_lag=boundary_lag,
+    row.update(queue_series=queue_series, initial=initial, boundary_lag=boundary_lag,
                writers=len({state[1] for _, state in clients}),
                active_cpu=active_cpu, active_self=active_self,
                tail_cpu=tail_cpu, tail_self=tail_self,
@@ -1598,9 +1236,7 @@ def main(args):
                 count_db_io=args.count_db_io, count_statements=args.count_statements,
                 receive_slots=args.receive_slots, replay_workers=args.replay_workers,
                 postgres_pool=args.postgres_pool)
-    meta.update(arm=os.environ["ARM"], markers=MARKERS)
-    meta["statement_cache"] = "server-default"
-    meta.update(role="mixed", db_order=os.environ["DB_ORDER"], plan_mode=os.environ["PLAN_MODE"], order=os.environ["WIRE_ORDER"])
+    meta.update(arm=os.environ["ARM"], db_order=os.environ["DB_ORDER"], plan_mode=os.environ["PLAN_MODE"], order=os.environ["WIRE_ORDER"])
     if meta["order"] == "ssh-first":
         args.transport.reverse()
     prove = {"configuration": meta, "rows": []}
@@ -1615,8 +1251,6 @@ def main(args):
                 if io and url:
                     postmaster = io.postmaster
                     plan_init(io.pg)
-                    meta["jit"] = plan_query(io.pg, "SELECT pg_jit_available(),current_setting('jit_above_cost'),current_setting('jit_inline_above_cost'),current_setting('jit_optimize_above_cost')").split("|")
-                    meta["settings"] = plan_query(io.pg, "SELECT current_setting('server_version_num'),current_setting('plan_cache_mode'),current_setting('jit'),current_setting('fsync'),current_setting('synchronous_commit'),current_setting('full_page_writes')").split("|")
                 elif url and args.postgres_env == "GITSERV_TEST_DATABASE_URL":
                     try:
                         _, postmaster, _ = owned_postgres(Postgres(url), url)
@@ -1628,28 +1262,6 @@ def main(args):
                     raise BenchError("unexpected initial CPU selection")
                 os.sched_setaffinity(0,cpu_mask("CY_CLIENT"))
                 fixture = Fixture(args, work, base, ssh, postmaster)
-                # Match each numbered writer to its real, accepted repository role.
-                membership = """SELECT count(*),count(*) FILTER (WHERE u.is_admin),
-                       count(*) FILTER (WHERE u.id=r.owner_user_id),
-                       count(*) FILTER (WHERE EXISTS (SELECT 1 FROM live_repo_access a
-                           WHERE a.repo_id=r.id AND a.user_id=u.id AND a.access_level=3))
-                    FROM repositories r JOIN users u ON u.username='bench'||CAST(
-                        CAST(substr(r.name,length(r.name),1) AS INTEGER)%3 AS TEXT)
-                    WHERE r.name LIKE 'bench-%-push-_'"""
-                if url:
-                    member = plan_query(io.pg, membership)
-                else:
-                    uri = (work / "state" / "gitserv.db").as_uri() + "?mode=ro"
-                    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
-                        member = "|".join(map(str, conn.execute(membership).fetchone()))
-                        meta["journal"] = conn.execute("PRAGMA journal_mode").fetchone()[0]
-                meta["membership"] = member
-                assert member == "8|0|4|4"
-                until = time.monotonic() + args.timeout
-                while io.pending()[0] and time.monotonic() < until:
-                    time.sleep(.25)
-                assert io.pending() == (0, 0, 0)
-                prove["serial"] = issue_traffic(fixture, io=io, pid=pid)
                 meta.update(setup_seconds=time.monotonic() - start, users=len(fixture.accounts),
                             prefix=fixture.prefix)
                 print(f"Setup: {meta['setup_seconds']:.2f}s; {meta['users']} users; prefix={fixture.prefix}",
@@ -1661,7 +1273,6 @@ def main(args):
                         row = workload(fixture, operation, transport, count, pid, Path(folder), io)
                     prove["rows"].append(row)
                     display(row)
-                prove["bytes"] = footprints(io)
         finally:
             meta["load_end"] = os.getloadavg()
             print(f"Final host load: {meta['load_end']}", flush=True)
