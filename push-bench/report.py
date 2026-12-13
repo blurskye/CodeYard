@@ -15,16 +15,20 @@ for row in data["rows"]:
           f"p95_ms={row['ms'][1]} pending={row['queue_pending']} "
           f"drain_s={row['queue_drain_seconds']:.3f} errors={row['errors']} tail={row['drain']}")
     assert data["configuration"]["replay_workers"] == int(os.environ["REPLAY_WORKERS"])
+    assert not row["errors"] and set(row["drain"]) <= {"ok"}
+    assert row["prepared_clients"] == row["clients"] == 8
+    assert on_time == row["completed"] > 0 and late == row["drain"].get("ok", 0) <= 8
+    assert not row["unverified"] and not row["queue_pending_after_drain"]
+    assert row["queue_dead_after"] == row["queue_dead_before"] == 0
+    if data["configuration"]["database"] == "sqlite":
+        assert not row["plans"] and row["cpu_per_accepted"]["postgres"] is None
+        continue
     states = row["queue_stages"]
     print("seconds prepared staged replay search profiles leased delayed repeated")
     print("boundary", states[11], "after clients", states[12], "final", states[-1])
     assert all(sum(s[1:6]) == point[2] for s, point in zip(states, row["queue_series"]))
     assert sum(states[12][1:6]) == row["queue_pending"]
     assert sum(states[-1][1:6]) == row["queue_pending_after_drain"]
-    assert row["prepared_clients"] == row["clients"]
-    assert on_time == row["completed"] and late == row["drain"].get("ok", 0)
-    assert not row["unverified"] and not row["queue_pending_after_drain"]
-    assert row["queue_dead_after"] == row["queue_dead_before"] == 0
     settings, totals, ranked = row["plans"]
     assert int(settings[4]) // 10000 == int(os.environ["PG_MAJOR"])
     assert data["configuration"]["statement_cache"] == int(os.environ["CACHE_CAP"])

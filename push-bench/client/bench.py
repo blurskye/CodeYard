@@ -1271,7 +1271,7 @@ def main(args):
                 count_db_io=args.count_db_io, count_statements=args.count_statements,
                 receive_slots=args.receive_slots, replay_workers=args.replay_workers,
                 postgres_pool=args.postgres_pool)
-    meta["statement_cache"] = int(os.environ["CACHE_CAP"])
+    meta["statement_cache"] = int(os.environ["CACHE_CAP"]) if pg_url else None
     meta.update(plan_mode=os.environ["PLAN_MODE"], order=os.environ["WIRE_ORDER"])
     if meta["order"] == "ssh-first":
         args.transport.reverse()
