@@ -1,4 +1,4 @@
-name: PostgreSQL planning for owners and invited collaborators
+name: Private repository API latency and verified pushes on SQLite and PostgreSQL
 on:
   push:
     branches: [codeyard-push-bench]
@@ -18,9 +18,8 @@ jobs:
     env:
       PG_MAJOR: "19"
       FIRST: ${{ matrix.first }}
-      ENGINE: postgres
       LAYOUT: isolated
-      ROLE_ORDER: ${{ matrix.order }}
+      DB_ORDER: ${{ matrix.order }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -48,12 +47,20 @@ jobs:
           sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends "postgresql-$PG_MAJOR" "postgresql-client-$PG_MAJOR"
       - name: Measure pushes, reads and durable workflow admission
         working-directory: push-bench
-        run: bash run.sh
+        run: |
+          set -euo pipefail
+          engines=(sqlite postgres)
+          if [[ $DB_ORDER == reverse ]]; then engines=(postgres sqlite); fi
+          status=0
+          for engine in "${engines[@]}"; do
+            ENGINE="$engine" bash run.sh || status=1
+          done
+          exit "$status"
       - name: Upload measurements
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: roles-${{ matrix.order }}-${{ matrix.first }}
+          name: latency-${{ matrix.order }}-${{ matrix.first }}
           path: push-bench/results/
           retention-days: 14
           if-no-files-found: error

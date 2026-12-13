@@ -14,8 +14,17 @@ assert c["replay_workers"] is c["postgres_pool"] is c["receive_slots"] is None
 if c["database"] == "postgres":
     print("postgres settings", c["settings"])
     assert c["settings"] == ["190000", "auto", "off", "on", "on", "on"]
-    assert c["role"] == os.environ["ROLE"]
-    assert c["membership"] == ("8|0|8|0" if c["role"] == "owner" else "8|0|0|8")
+else:
+    assert c["journal"] == "wal"
+assert c["role"] == "mixed" and c["membership"] == "8|0|4|4"
+assert c["db_order"] == os.environ["DB_ORDER"]
+for label, api in [("serial", data["serial"]), *((r["transport"], r["api"]) for r in data["rows"])]:
+    print(label, api)
+    assert not api["errors"]
+    counts = {v["n"] for v in api["samples"].values()}
+    assert len(counts) == 1 and min(counts) > 0
+    if label == "serial":
+        assert counts == {48}
 for r in data["rows"]:
     on, late, n = r["verified"], r["verified_late"], r["clients"]
     elapsed = r["wall_seconds"] + r["queue_drain_seconds"]
@@ -28,10 +37,6 @@ assert [(r["transport"], r["clients"]) for r in data["rows"]] == [
     for n in (8,)]
 for r in data["rows"]:
     n = r["clients"]
-    settings, totals, queries = r["plans"]
-    assert settings[:5] == ["auto", "off", "on", "top", "190000"]
-    assert totals[0] > 0 and totals[1] > 0 and totals[2] > 0 and queries
-    assert all(len(q[-1]) == len(c["markers"]) for q in queries)
     assert r["prepared_clients"] == n and not r["errors"] and set(r["drain"]) <= {"ok"}
     assert r["verified"] == r["completed"] > 0 and r["verified_late"] == r["drain"].get("ok", 0) <= n
     assert not r["unverified"] and not r["queue_pending_after_drain"]
