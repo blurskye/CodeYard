@@ -7,20 +7,21 @@ if [[ $ENGINE == postgres ]]; then
     args+=(--postgres-env GITSERV_TEST_DATABASE_URL)
 fi
 # A fresh server and database for each round. The protocols run serially.
-for round in control 1 2 3 generic ordered; do
-    export PLAN_MODE=auto WIRE_ORDER="$FIRST-first"
+rounds=(default wide small smallwide widegeneric)
+if [[ $SWEEP_ORDER == reverse ]]; then rounds=(widegeneric smallwide small wide default); fi
+for round in "${rounds[@]}"; do
+    export PLAN_MODE=auto WIRE_ORDER="$FIRST-first" CACHE_CAP=100
     seconds=60
     count=8
-    if [[ $round == control ]]; then seconds=12; count=1; fi
-    if [[ $round == generic || $round == ordered ]]; then
-        PLAN_MODE=$round
-        seconds=30
-    fi
+    pool=20
+    case "$round" in wide|smallwide|widegeneric) CACHE_CAP=512;; esac
+    case "$round" in small|smallwide) pool=8;; esac
+    if [[ $round == widegeneric ]]; then PLAN_MODE=generic; fi
     path="$TMPDIR/$round"
     echo "Starting $ENGINE $LAYOUT C$count round $round at $(date -u)"
     code=0
     timeout -k 125 900 python3 -IBu client/bench.py --binary "$bin" --users 1 \
-        --clients "$count" --operations push --transport both --seconds "$seconds" \
+        --clients "$count" --postgres-pool "$pool" --operations push --transport both --seconds "$seconds" \
         --timeout 45 --topology "$LAYOUT" --verify-push --drain-queue \
         "${args[@]}" --output "$path" > "$TMPDIR/$round.log" 2>&1 || code=$?
     probe=not-started

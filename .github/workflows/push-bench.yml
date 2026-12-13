@@ -1,4 +1,4 @@
-name: Codeyard PostgreSQL comparison
+name: PostgreSQL 19 statement reuse
 on:
   push:
     branches: [codeyard-push-bench]
@@ -13,11 +13,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        layout: [isolated, branches]
+        order: [forward, reverse]
         first: [http, ssh]
     env:
       PG_MAJOR: "19"
       FIRST: ${{ matrix.first }}
+      SWEEP_ORDER: ${{ matrix.order }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -47,13 +48,13 @@ jobs:
         working-directory: push-bench
         env:
           ENGINE: postgres
-          LAYOUT: ${{ matrix.layout }}
+          LAYOUT: isolated
         run: bash run.sh
       - name: Upload measurements
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: pg-19-${{ matrix.layout }}-${{ matrix.first }}
+          name: reuse-${{ matrix.order }}-${{ matrix.first }}
           path: push-bench/results/
           retention-days: 14
           if-no-files-found: error

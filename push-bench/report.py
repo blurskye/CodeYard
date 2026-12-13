@@ -20,6 +20,8 @@ for row in data["rows"]:
     assert row["queue_dead_after"] == row["queue_dead_before"] == 0
     settings, totals, ranked = row["plans"]
     assert int(settings[4]) // 10000 == int(os.environ["PG_MAJOR"])
+    assert data["configuration"]["statement_cache"] == int(os.environ["CACHE_CAP"])
+    assert settings[7] > 0 and settings[8] > 0
     mode = os.environ["PLAN_MODE"]
     assert settings[0] == ("force_generic_plan" if mode == "generic" else "auto")
     assert settings[1:4] == ["off", "on", "top"]

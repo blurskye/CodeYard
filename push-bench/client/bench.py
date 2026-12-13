@@ -246,7 +246,9 @@ def serving(args, work, url, output):
                PUBLIC_SSH_CLONE_BASE=ssh, COOKIE_SECURE="false", CI_EXECUTION_MODE="local",
                SECRETS_MASTER_KEY=secrets.token_hex(32), RUST_LOG="warn", NO_COLOR="1")
     if url:
-        env["DATABASE_URL"] = url
+        if "?" in url:
+            raise BenchError("fixture URL already contains options")
+        env["DATABASE_URL"] = url + "?statement-cache-capacity=" + os.environ["CACHE_CAP"]
     for key, value in (("GIT_RECEIVE_LIMIT", args.receive_slots),
                        ("POST_RECEIVE_WORKERS", args.replay_workers),
                        ("DATABASE_POOL_SIZE", args.postgres_pool)):
@@ -446,7 +448,11 @@ def plan_stats(pg):
           json_build_array(current_setting('plan_cache_mode'),current_setting('jit'),
                            current_setting('pg_stat_statements.track_planning'),current_setting('pg_stat_statements.track'),
                            current_setting('server_version_num'),pg_jit_available(),
-                           current_setting('join_collapse_limit')),
+                           current_setting('join_collapse_limit'),
+                           (SELECT count(*) FROM s),
+                           (SELECT sum(octet_length(query)) FROM public.pg_stat_statements
+                            WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database())
+                              AND toplevel AND (calls>0 OR plans>0))),
           (SELECT json_build_array({totals}) FROM s),
           (SELECT json_agg(json_build_array(family,size,{','.join(fields)}) ORDER BY total_plan_time+total_exec_time DESC) FROM ranked))
     """)
@@ -1235,6 +1241,7 @@ def main(args):
                 count_db_io=args.count_db_io, count_statements=args.count_statements,
                 receive_slots=args.receive_slots, replay_workers=args.replay_workers,
                 postgres_pool=args.postgres_pool)
+    meta["statement_cache"] = int(os.environ["CACHE_CAP"])
     meta.update(plan_mode=os.environ["PLAN_MODE"], order=os.environ["WIRE_ORDER"])
     if meta["order"] == "ssh-first":
         args.transport.reverse()
