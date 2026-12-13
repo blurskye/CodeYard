@@ -379,6 +379,20 @@ def queue_query(age_ms):
 
 OLDEST_PENDING = f"(min(created_at) FILTER (WHERE {PENDING_PUSH}))"
 POSTGRES_QUEUE = queue_query(f"(EXTRACT(EPOCH FROM clock_timestamp()-{OLDEST_PENDING})*1000)::bigint")
+# Capture the exact stage split in the same snapshot as the queue length.
+# The final three counters are overlapping subsets of pending work.
+QUEUE_BREAKDOWN = [
+    "state='prepared'", "state='staged'",
+    "state='ready' AND substr(id,1,13)<>'search-index:'",
+    "state='ready' AND substr(id,1,13)='search-index:'", "state='profiles'",
+    "lease_until > statement_timestamp()", "next_attempt_at > statement_timestamp()",
+    "attempts > 1",
+]
+POSTGRES_QUEUE = POSTGRES_QUEUE.replace(
+    " FROM post_receive_pushes",
+    "".join(f", count(*) FILTER (WHERE {PENDING_PUSH} AND ({condition}))"
+            for condition in QUEUE_BREAKDOWN) + " FROM post_receive_pushes",
+)
 SQLITE_QUEUE = queue_query(f"CAST((julianday('now')-julianday({OLDEST_PENDING}))*86400000 AS INTEGER)")
 
 
@@ -495,7 +509,16 @@ class DatabaseIo:
                     return 0, f"{count}|{age}|{dead}"
         else:
             def query():
-                return self.pg.query(POSTGRES_QUEUE, timeout=10)
+                code, output = self.pg.query(POSTGRES_QUEUE, timeout=10)
+                fields = output.strip().split("|")
+                if code or len(fields) != 3 + len(QUEUE_BREAKDOWN):
+                    return 1, ""
+                if not all(re.fullmatch(r"[0-9]+", value) for value in fields[3:]):
+                    return 1, ""
+                self.queue_counts = list(map(int, fields[3:]))
+                if str(sum(self.queue_counts[:5])) != fields[0]:
+                    return 1, ""
+                return 0, "|".join(fields[:3])
         return queue_sample(query)
 
     def difference(self, before, after):
@@ -854,9 +877,14 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
         raise BenchError("fixture queue not empty")
     dead_before = initial[2]
     queue_series = []
+    stages = []
+    def sample_stages():
+        if io.url:
+            stages.append([time.monotonic() - started, *io.queue_counts])
     def queue_point():
         begin = time.monotonic()
         values = io.pending()
+        sample_stages()
         queue_series.append([begin-started, time.monotonic()-begin, *values])
     def wait_until(target):
         remaining = target - time.monotonic()
@@ -897,10 +925,12 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
         queue_at_end = queue_final = None
         if args.drain_queue:
             queue_at_end = queue_final = io.pending()
+            sample_stages()
             drain_deadline = after + args.timeout
             while queue_final[0] and time.monotonic() < drain_deadline:
                 time.sleep(0.25)
                 queue_final = io.pending()
+                sample_stages()
             drain_elapsed = time.monotonic() - after
         samples.append(observe(pid,fixture.postmaster))
         end_us = time.time_ns() // 1000
@@ -958,7 +988,7 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
     tail_pg = (clients_done_pg - window_pg)/tick_hz if clients_done_pg is not None else None
     drain_pg = pg_cpu - (clients_done_pg-pg_ticks)/tick_hz if clients_done_pg is not None else None
     row.update(samples=samples, hz=tick_hz, servers=cpu_mask("CY_SERVER"), client_mask=cpu_mask("CY_CLIENT"), topo=topology())
-    row.update(queue_series=queue_series, initial=initial, boundary_lag=boundary_lag,
+    row.update(queue_stages=stages, queue_series=queue_series, initial=initial, boundary_lag=boundary_lag,
                writers=len({state[1] for _, state in clients}),
                active_cpu=active_cpu, active_self=active_self,
                tail_cpu=tail_cpu, tail_self=tail_self,

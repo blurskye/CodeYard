@@ -1,4 +1,4 @@
-name: PostgreSQL 19 statement reuse
+name: PostgreSQL 19 post-receive throughput
 on:
   push:
     branches: [codeyard-push-bench]
@@ -54,7 +54,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: reuse-${{ matrix.order }}-${{ matrix.first }}
+          name: replay-${{ matrix.order }}-${{ matrix.first }}
           path: push-bench/results/
           retention-days: 14
           if-no-files-found: error

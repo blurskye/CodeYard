@@ -34,14 +34,16 @@ chmod 0500 "$work/codeyard" "$work/act"
 cp runtime.sha256 inputs.sha256 "$out/"
 (cd "$work"; sha256sum --strict -c "$out/runtime.sha256")
 export CI_ACT_BINARY="$work/act" WEBUI_DIST="$work/webui" bin="$work/codeyard"
+code=0
 if [[ $ENGINE == postgres ]]; then
     [[ $PG_MAJOR == 19 ]]
     PG_BIN="/usr/lib/postgresql/$PG_MAJOR/bin"
     export PG_BIN
     "$PG_BIN/postgres" --version | tee -a "$out/host.txt"
-    TMPDIR=/tmp bash scripts/builder-test.sh env TMPDIR="$work" bash sweep.sh
+    TMPDIR=/tmp bash scripts/builder-test.sh env TMPDIR="$work" bash sweep.sh || code=$?
 else
     TMPDIR="$work" bash sweep.sh
 fi
 (cd "$work"; sha256sum --strict -c "$out/runtime.sha256")
 (cd "$out"; sha256sum -- *.json *.txt *.tsv inputs.sha256 runtime.sha256 > receipt.sha256)
+exit "$code"
