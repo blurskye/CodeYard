@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 [[ $EUID != 0 && $ENGINE =~ ^(sqlite|postgres)$ && $LAYOUT =~ ^(isolated|branches)$ ]]
-[[ $ARM =~ ^(default|off)$ ]]
+[[ $ARM =~ ^(sqlite|on|off)$ ]]
 export out="$PWD/results/$ARM"
 mkdir -p "$out"
 work=$(mktemp -d /tmp/cy-rates.XXXXXXXX)
@@ -37,9 +37,8 @@ cp runtime.sha256 inputs.sha256 "$out/"
 export CI_ACT_BINARY="$work/act" WEBUI_DIST="$work/webui" bin="$work/codeyard"
 code=0
 if [[ $ENGINE == postgres ]]; then
-    [[ $PG_MAJOR == 16 ]]
-    PG_BIN=$(pg_config --bindir)
-    [[ $("$PG_BIN/postgres" --version) == "postgres (PostgreSQL) 16.16 "* ]]
+    [[ $PG_MAJOR == 19 ]]
+    PG_BIN="/usr/lib/postgresql/$PG_MAJOR/bin"
     export PG_BIN
     "$PG_BIN/postgres" --version | tee -a "$out/host.txt"
     TMPDIR=/tmp bash scripts/builder-test.sh env TMPDIR="$work" bash sweep.sh || code=$?
