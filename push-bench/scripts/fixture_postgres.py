@@ -133,7 +133,7 @@ def disposable_database(url):
         candidate = database_url(url, name)
         owned_postgres(Postgres(candidate), candidate)
         setting = {"auto": None, "generic": "plan_cache_mode = force_generic_plan",
-                   "nojit": "jit = off"}[os.environ["PLAN_MODE"]]
+                   "ordered": "join_collapse_limit = 1"}[os.environ["PLAN_MODE"]]
         if setting:
             status, _ = pg.query(limit, f'ALTER DATABASE "{name}" SET {setting}')
             if status != 0:

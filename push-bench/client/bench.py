@@ -421,6 +421,9 @@ def plan_stats(pg):
               'workflow','webhook','dependency','repositories','users','ssh_keys']
     label=' '.join(f"WHEN position('{s}' in lower(query))>0 THEN '{s}'" for s in families)
     label = ("WHEN position('k.public_key as key, k.key_type, k.fingerprint' in lower(query))>0 "
+             "AND position('git_push_repo_authority' in lower(query))>0 "
+             "THEN 'guarded_publication' "
+             "WHEN position('k.public_key as key, k.key_type, k.fingerprint' in lower(query))>0 "
              "AND position('left join personal_access_tokens' in lower(query))>0 "
              "THEN 'direct_git_grant' " + label)
     fields=['calls','plans','total_plan_time','total_exec_time','jit_functions','jit_ms',
@@ -442,7 +445,8 @@ def plan_stats(pg):
       SELECT json_build_array(
           json_build_array(current_setting('plan_cache_mode'),current_setting('jit'),
                            current_setting('pg_stat_statements.track_planning'),current_setting('pg_stat_statements.track'),
-                           current_setting('server_version_num'),pg_jit_available()),
+                           current_setting('server_version_num'),pg_jit_available(),
+                           current_setting('join_collapse_limit')),
           (SELECT json_build_array({totals}) FROM s),
           (SELECT json_agg(json_build_array(family,size,{','.join(fields)}) ORDER BY total_plan_time+total_exec_time DESC) FROM ranked))
     """)

@@ -22,7 +22,8 @@ for row in data["rows"]:
     assert int(settings[4]) // 10000 == int(os.environ["PG_MAJOR"])
     mode = os.environ["PLAN_MODE"]
     assert settings[0] == ("force_generic_plan" if mode == "generic" else "auto")
-    assert settings[1:4] == ["off" if mode == "nojit" else "on", "on", "top"]
+    assert settings[1:4] == ["off", "on", "top"]
+    assert settings[6] == ("1" if mode == "ordered" else "8")
     assert totals[0] > 0 and totals[1] > 0 and ranked
     print("calls plans plan_ms exec_ms jit_functions jit_ms generic custom wal_bytes blocks_read")
     print("plan counters", settings, "per ACK", [round(v/(on_time+late), 2) for v in totals])
