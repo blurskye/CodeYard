@@ -2,7 +2,8 @@
 set -euo pipefail
 umask 077
 [[ $EUID != 0 && $ENGINE =~ ^(sqlite|postgres)$ && $LAYOUT =~ ^(isolated|branches)$ ]]
-export out="$PWD/results/$ENGINE"
+[[ $ARM =~ ^(sqlite|on|off)$ ]]
+export out="$PWD/results/$ARM"
 mkdir -p "$out"
 work=$(mktemp -d /tmp/cy-rates.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT

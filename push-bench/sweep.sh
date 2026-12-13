@@ -13,7 +13,7 @@ result=0
 echo "Measuring $ROLE ($WIRE_ORDER)"
 path="$TMPDIR/$ROLE"
 code=0
-timeout -k 125 950 python3 -IBu client/bench.py --binary "$bin" --users 3 \
+timeout -k 125 1150 python3 -IBu client/bench.py --binary "$bin" --users 3 \
     --clients 8 --operations push --transport both --seconds 60 \
     --timeout 60 --topology "$LAYOUT" --verify-push --drain-queue \
     "${args[@]}" --output "$path" > "$TMPDIR/$ROLE.log" 2>&1 || code=$?

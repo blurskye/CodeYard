@@ -1,4 +1,4 @@
-name: Private repository API latency and verified pushes on SQLite and PostgreSQL
+name: Paired PG19 JIT, endpoint planning and SQLite service cost
 on:
   push:
     branches: [codeyard-push-bench]
@@ -9,7 +9,7 @@ permissions:
 jobs:
   push:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 65
     strategy:
       fail-fast: false
       matrix:
@@ -49,18 +49,20 @@ jobs:
         working-directory: push-bench
         run: |
           set -euo pipefail
-          engines=(sqlite postgres)
-          if [[ $DB_ORDER == reverse ]]; then engines=(postgres sqlite); fi
+          cases=(off sqlite on)
+          if [[ $DB_ORDER == reverse ]]; then cases=(on sqlite off); fi
           status=0
-          for engine in "${engines[@]}"; do
-            ENGINE="$engine" bash run.sh || status=1
+          for mode in "${cases[@]}"; do
+            engine=postgres
+            if [[ $mode == sqlite ]]; then engine=sqlite; fi
+            ARM="$mode" ENGINE="$engine" bash run.sh || status=1
           done
           exit "$status"
       - name: Upload measurements
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: latency-${{ matrix.order }}-${{ matrix.first }}
+          name: endpoint-${{ matrix.order }}-${{ matrix.first }}
           path: push-bench/results/
           retention-days: 14
           if-no-files-found: error

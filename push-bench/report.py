@@ -13,13 +13,19 @@ assert c["statement_cache"] == "server-default"
 assert c["replay_workers"] is c["postgres_pool"] is c["receive_slots"] is None
 if c["database"] == "postgres":
     print("postgres settings", c["settings"])
-    assert c["settings"] == ["190000", "auto", "off", "on", "on", "on"]
+    assert c["settings"] == ["190000", "auto", os.environ["ARM"], "on", "on", "on"]
+    print("JIT available and cost thresholds", c["jit"])
+    if c["arm"] == "on":
+        assert c["jit"][0] == "t"
 else:
     assert c["journal"] == "wal"
+assert c["arm"] == os.environ["ARM"]
 assert c["role"] == "mixed" and c["membership"] == "8|0|4|4"
 assert c["db_order"] == os.environ["DB_ORDER"]
 for label, api in [("serial", data["serial"]), *((r["transport"], r["api"]) for r in data["rows"])]:
-    print(label, api)
+    print(label, api["samples"], api["errors"])
+    for k, profile in api["profiles"].items():
+        print(k, profile["cpu_seconds"], profile["plans"][:2] if profile["plans"] else None)
     assert not api["errors"]
     counts = {v["n"] for v in api["samples"].values()}
     assert len(counts) == 1 and min(counts) > 0
@@ -38,6 +44,7 @@ assert [(r["transport"], r["clients"]) for r in data["rows"]] == [
 for r in data["rows"]:
     n = r["clients"]
     assert r["prepared_clients"] == n and not r["errors"] and set(r["drain"]) <= {"ok"}
+    assert len(r["receipts"]) == r["verified"] + r["verified_late"]
     assert r["verified"] == r["completed"] > 0 and r["verified_late"] == r["drain"].get("ok", 0) <= n
     assert not r["unverified"] and not r["queue_pending_after_drain"]
     assert r["queue_dead_after"] == r["queue_dead_before"] == 0
