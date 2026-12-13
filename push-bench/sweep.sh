@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+: "${bin:?}" "${out:?}"
+args=()
+if [[ $ENGINE == postgres ]]; then
+    : "${GITSERV_TEST_DATABASE_URL:?}"
+    args+=(--postgres-env GITSERV_TEST_DATABASE_URL)
+fi
+# A fresh server and database for each round. The protocols run serially.
+for round in control 1 2 3; do
+    seconds=60
+    count=8
+    if [[ $round == control ]]; then seconds=12; count=1; fi
+    path="$TMPDIR/$round"
+    echo "Starting $ENGINE $LAYOUT C$count round $round at $(date -u)"
+    code=0
+    timeout -k 125 900 python3 -IBu client/bench.py --binary "$bin" --users 1 \
+        --clients "$count" --operations push --transport both --seconds "$seconds" \
+        --timeout 45 --topology "$LAYOUT" --verify-push --drain-queue \
+        "${args[@]}" --output "$path" > "$TMPDIR/$round.log" 2>&1 || code=$?
+    probe=not-started
+    stage=complete
+    if [[ -s $path/probe ]]; then probe=$(head -c 256 "$path/probe"); fi
+    if (( code )); then
+        stage=unknown
+        if [[ -s $path/failure ]]; then stage=$(head -c 256 "$path/failure"); fi
+    fi
+    printf '%s\t%d\t%s\t%s\n' "$round" "$code" "$probe" "$stage" | tee -a "$out/status.tsv"
+    if [[ -f $path/results.json ]]; then
+        cp "$path/results.json" "$out/$round.json"
+        python3 -IB report.py "$out/$round.json"
+    fi
+    [[ $code == 0 && $probe == ready ]]
+done

@@ -1,0 +1,36 @@
+name: Codeyard push benchmark
+on:
+  push:
+    branches: [codeyard-push-bench]
+
+permissions:
+  contents: read
+
+jobs:
+  push:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [sqlite, postgres]
+        layout: [isolated, branches]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          lfs: true
+          persist-credentials: false
+      - name: Verify binaries and measure loopback Git pushes
+        working-directory: push-bench
+        env:
+          ENGINE: ${{ matrix.database }}
+          LAYOUT: ${{ matrix.layout }}
+        run: bash run.sh
+      - name: Upload measurements
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: push-${{ matrix.database }}-${{ matrix.layout }}
+          path: push-bench/results/
+          retention-days: 14
+          if-no-files-found: error
