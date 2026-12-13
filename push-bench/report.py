@@ -13,7 +13,9 @@ assert c["statement_cache"] == "server-default"
 assert c["replay_workers"] is c["postgres_pool"] is c["receive_slots"] is None
 if c["database"] == "postgres":
     print("postgres settings", c["settings"])
-    assert c["settings"] == ["190000", "auto", "on", "on", "on", "on"]
+    assert c["settings"] == ["190000", "auto", "off", "on", "on", "on"]
+    assert c["role"] == os.environ["ROLE"]
+    assert c["membership"] == ("8|0|8|0" if c["role"] == "owner" else "8|0|0|8")
 for r in data["rows"]:
     on, late, n = r["verified"], r["verified_late"], r["clients"]
     elapsed = r["wall_seconds"] + r["queue_drain_seconds"]
@@ -23,9 +25,13 @@ for r in data["rows"]:
           f"reads={r['reads']} workflow={r['workflow']}")
 assert [(r["transport"], r["clients"]) for r in data["rows"]] == [
     (wire, n) for wire in (["http", "ssh"] if os.environ["FIRST"] == "http" else ["ssh", "http"])
-    for n in (1, 3, 8)]
+    for n in (8,)]
 for r in data["rows"]:
     n = r["clients"]
+    settings, totals, queries = r["plans"]
+    assert settings[:5] == ["auto", "off", "on", "top", "190000"]
+    assert totals[0] > 0 and totals[1] > 0 and totals[2] > 0 and queries
+    assert all(len(q[-1]) == len(c["markers"]) for q in queries)
     assert r["prepared_clients"] == n and not r["errors"] and set(r["drain"]) <= {"ok"}
     assert r["verified"] == r["completed"] > 0 and r["verified_late"] == r["drain"].get("ok", 0) <= n
     assert not r["unverified"] and not r["queue_pending_after_drain"]

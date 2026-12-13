@@ -173,24 +173,33 @@ def owned_postgres(pg, url):
             raise ValueError
         with (data / "postmaster.pid").open() as source:
             pid, directory, started, port = source.read(4096).splitlines()[:4]
-        if Path(directory) != data or int(pid) <= 1:
+        if (Path(directory) != data or not re.fullmatch(r"[1-9][0-9]*", pid)
+                or int(pid) <= 1 or not re.fullmatch(r"[1-9][0-9]*", started)):
             raise ValueError
         status, control = command(["pg_controldata", str(data)], env=pg.env, timeout=5)
         match = re.search(r"(?m)^Database system identifier:\s+(\d+)$", control)
         if status != 0 or not match:
             raise ValueError
-        identity = (str(data), started, port, match[1], "f")
+        expected = (str(data), pid, started, port, match[1], "f")
         status, found = pg.query(IDENTITY_SQL, timeout=10)
-        if status != 0 or tuple(found.strip().split("|")) != identity:
+        identity = tuple(found.strip().split("|"))
+        if (status != 0 or identity[:-1] != expected
+                or not re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", identity[-1])):
             raise ValueError
         return data, int(pid), identity
     except (OSError, ValueError, IndexError):
         raise PostgresFixtureError("PostgreSQL profiling requires the connected, owned builder cluster") from None
 
 
+# The lock file records MyStartTime before the server initializes PgStartTime.
+# Compare the owned fixture's PID and lock timestamp with the same fields on
+# the server. Pin the independent SQL timestamp across subsequent I/O samples.
 IDENTITY_SQL = (
-    "SELECT current_setting('data_directory'), trunc(extract(epoch FROM pg_postmaster_start_time())), "
-    "current_setting('port'), system_identifier, pg_is_in_recovery() FROM pg_control_system()"
+    "SELECT current_setting('data_directory'), split_part(contents, chr(10), 1), "
+    "split_part(contents, chr(10), 3), current_setting('port'), system_identifier, "
+    "pg_is_in_recovery(), extract(epoch FROM pg_postmaster_start_time()) "
+    "FROM pg_control_system() CROSS JOIN "
+    "pg_catalog.pg_read_file('postmaster.pid', 0, 4096) AS lock_file(contents)"
 )
 
 

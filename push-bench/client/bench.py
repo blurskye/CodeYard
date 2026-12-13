@@ -244,7 +244,7 @@ def serving(args, work, url, output):
                SSH_ADDR=f"127.0.0.1:{ssh_port}", HOST_KEY_PATH=str(work / "host-key"),
                SSH_MODE="builtin", PUBLIC_URL=base, PUBLIC_HTTP_CLONE_BASE=base,
                PUBLIC_SSH_CLONE_BASE=ssh, COOKIE_SECURE="false", CI_EXECUTION_MODE="local",
-               CI_TRUSTED_ACTOR_IDS="1,2,3", CI_LOCAL_RUNNER="false",
+               CI_TRUSTED_ACTOR_IDS="1,2,3,4", CI_LOCAL_RUNNER="false",
                SECRETS_MASTER_KEY=secrets.token_hex(32), RUST_LOG="warn", NO_COLOR="1")
     if url:
         if "?" in url:
@@ -420,6 +420,63 @@ def plan_query(pg,*sql):
     if status != 0:
         raise BenchError("plan counter error")
     return value.strip()
+
+
+MARKERS = ['check_suite_preferences', 'gists g join users own', 'as token_user_id', 'requested.user_id', 'as job_account', 'from users u join personal_access_tokens t', 'from personal_access_tokens t where token_hash', 'from repositories r join users u on u.id=$1 where r.id=$2', 'from ci_runs_live', 'post_receive_push_capacity', 'post_receive_repo_capacity', 'organization_token_policies', 'oauth_app_tokens', 'github_app_tokens', 'fine_grained_tokens', 'actions_github_tokens', 'org_saml_grants', 'live_repo_access', 'github_app_installations', 'ci_push', 'ci_runs', 'secret_scanning', 'repository_migration_locks', 'repository_home_serving', 'from repositories r', 'select exists', 'for share', 'for update', 'insert into', 'update repositories', 'team_ancestors', 'post_receive_pushes', 'post_receive_effects', 'post_receive_transactions', 'github_app_repositories', 'repository_features', 'workflow', 'notifications', 'is_archived', 'repo_access', 'token_hash', 'login_attempt', 'post_receive', 'repositories_with_live_engagement', 'ci_current_authority', 'ci_jobs', 'repository_id', 'actor_id', 'repository_invitations', 'repository_default_tips', 'repository_ref_tips', 'from users', 'pull_requests', 'git_push_repo_authority', 'repository_policy', 'git_push_actor_authority', 'org_memberships', 'block_edge_denials', 'live_outside_conversion_active', 'ci_accepted', 'app_id', 'repository_secret', 'check_suite', 'deploy_keys', 'private_fork_source_access']
+
+
+def plan_init(pg):
+    plan_query(pg,"CREATE EXTENSION pg_stat_statements SCHEMA public")
+
+
+def plan_reset(pg):
+    plan_query(pg,"SELECT public.pg_stat_statements_reset(0::oid,oid,0::bigint) FROM pg_database WHERE datname=current_database()")
+
+
+def plan_stats(pg):
+    # Only constant family labels, integer lengths and timing totals leave PostgreSQL.
+    families=['git_push_repo_authority','effective_repo_access','team_ancestors',
+              'repositories_with_live_engagement','post_receive','repository_ref_tips',
+              'repository_default_tips','personal_access_tokens','notification_fanout',
+              'workflow','webhook','dependency','repositories','users','ssh_keys']
+    label=' '.join(f"WHEN position('{s}' in lower(query))>0 THEN '{s}'" for s in families)
+    label = ("WHEN position('k.public_key as key, k.key_type, k.fingerprint' in lower(query))>0 "
+             "AND position('git_push_repo_authority' in lower(query))>0 "
+             "THEN 'guarded_publication' "
+             "WHEN position('k.public_key as key, k.key_type, k.fingerprint' in lower(query))>0 "
+             "AND position('left join personal_access_tokens' in lower(query))>0 "
+             "THEN 'direct_git_grant' " + label)
+    mask = " || ".join(f"CASE WHEN position('{s}' in lower(query))>0 THEN '1' ELSE '0' END"
+                       for s in MARKERS)
+    fields=['calls','plans','total_plan_time','total_exec_time','jit_functions','jit_ms',
+            'generic_plan_calls','custom_plan_calls','wal_bytes','shared_blks_read']
+    totals=','.join('sum('+s+')' for s in fields)
+    value=plan_query(pg,f"""
+      WITH s AS MATERIALIZED (
+          SELECT CASE {label} ELSE 'other' END AS family,length(query) AS size, ({mask}) AS mask,
+                 calls,plans,total_plan_time,total_exec_time,jit_functions,
+                 generic_plan_calls,custom_plan_calls,wal_bytes,shared_blks_read,
+                 jit_generation_time+jit_inlining_time+jit_optimization_time+jit_emission_time AS jit_ms
+            FROM public.pg_stat_statements
+           WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database())
+             AND toplevel AND query IS NOT NULL AND (calls>0 OR plans>0)
+      ), ranked AS (
+          SELECT * FROM s ORDER BY (family='direct_git_grant') DESC,
+                                   total_plan_time+total_exec_time DESC LIMIT 48
+      )
+      SELECT json_build_array(
+          json_build_array(current_setting('plan_cache_mode'),current_setting('jit'),
+                           current_setting('pg_stat_statements.track_planning'),current_setting('pg_stat_statements.track'),
+                           current_setting('server_version_num'),pg_jit_available(),
+                           current_setting('join_collapse_limit'),
+                           (SELECT count(*) FROM s),
+                           (SELECT sum(octet_length(query)) FROM public.pg_stat_statements
+                            WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database())
+                              AND toplevel AND (calls>0 OR plans>0))),
+          (SELECT json_build_array({totals}) FROM s),
+          (SELECT json_agg(json_build_array(family,size,{','.join(fields)},mask) ORDER BY total_plan_time+total_exec_time DESC) FROM ranked))
+    """)
+    return json.loads(value)
 
 
 class DatabaseIo:
@@ -630,7 +687,9 @@ class Fixture:
         self.known_hosts = (args.known_hosts or work / "known_hosts", bool(args.known_hosts))
         self.prefix = args.prefix or f"bench-{secrets.token_hex(5)}"
         if args.binary:
-            self.accounts = [local_account(base, f"bench{i}", i == 0,
+            # Keep site administration out of both measurements.
+            local_account(base, "setupbench", True, None)
+            self.accounts = [local_account(base, f"bench{i}", False,
                                            work / f"key-{i}" if "ssh" in args.transport else None)
                              for i in range(args.users)]
         else:
@@ -645,7 +704,7 @@ class Fixture:
                 raise BenchError("supply only one token per benchmark user")
         for user in self.accounts:
             _, info = user.rest(base, "GET", "/user")
-            if info["login"] != user.name or info["id"] not in (1, 2, 3):
+            if info["login"] != user.name or info["id"] not in (2, 3, 4):
                 raise BenchError("unexpected disposable actor")
         self.source = work / "seed"
         self.source.mkdir()
@@ -662,7 +721,7 @@ class Fixture:
         require(git("-C", read_source, "commit", "-qam", "Read tip"), "commit read tip")
         require(git("-C", read_source, "push", "--porcelain", self.remote(self.read_repo, "http"),
                     "HEAD:refs/heads/main", env=self.env(self.accounts[0], "http")), "seed read fixture")
-        self.repos = [self.create(f"push-{i}", self.accounts[i % len(self.accounts)])
+        self.repos = [self.create(f"push-{i}", self.accounts[(i + int(os.environ["ROLE"] == "collaborator")) % len(self.accounts)])
                       for i in range(args.repositories)]
         if args.topology == "branches":
             repo, account = self.repos[0], self.accounts[0]
@@ -682,7 +741,7 @@ class Fixture:
         owner.rest(self.base, "POST", "/user/repos", {"name": name, "private": True}, (201,))
         repo = f"{owner.name}/{name}"
         for account in self.accounts:
-            if account == owner or (suffix.startswith("push-") and self.args.topology == "isolated"):
+            if account == owner:
                 continue
             status, invitation = owner.rest(self.base, "PUT", f"/repos/{repo}/collaborators/{account.name}",
                                             {"permission": "push"}, (201, 204))
@@ -925,6 +984,7 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
         if remaining > 0:
             time.sleep(remaining)
     watermark = run_rows(io)
+    plan_reset(io.pg)
     with ThreadPoolExecutor(max_workers=count + 1) as pool:
         try:
             reads = pool.submit(read_traffic, fixture, count, barrier, lambda: deadline)
@@ -975,7 +1035,7 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
                   if pg_ticks is not None else None)
     admissions = run_rows(io, watermark)
     expected_runs = Counter()
-    plans = None
+    plans = plan_stats(io.pg)
     server_own = (final_own - own) / tick_hz if pid else None
     cpu = (final_ticks - ticks) / tick_hz if pid else None
     if cpu is not None and cpu < 0:
@@ -1318,7 +1378,7 @@ def main(args):
                 receive_slots=args.receive_slots, replay_workers=args.replay_workers,
                 postgres_pool=args.postgres_pool)
     meta["statement_cache"] = "server-default"
-    meta.update(plan_mode=os.environ["PLAN_MODE"], order=os.environ["WIRE_ORDER"])
+    meta.update(role=os.environ["ROLE"], markers=MARKERS, plan_mode=os.environ["PLAN_MODE"], order=os.environ["WIRE_ORDER"])
     if meta["order"] == "ssh-first":
         args.transport.reverse()
     prove = {"configuration": meta, "rows": []}
@@ -1332,6 +1392,7 @@ def main(args):
                 postmaster = None
                 if io and url:
                     postmaster = io.postmaster
+                    plan_init(io.pg)
                     meta["settings"] = plan_query(io.pg, "SELECT current_setting('server_version_num'),current_setting('plan_cache_mode'),current_setting('jit'),current_setting('fsync'),current_setting('synchronous_commit'),current_setting('full_page_writes')").split("|")
                 elif url and args.postgres_env == "GITSERV_TEST_DATABASE_URL":
                     try:
@@ -1344,6 +1405,14 @@ def main(args):
                     raise BenchError("unexpected initial CPU selection")
                 os.sched_setaffinity(0,cpu_mask("CY_CLIENT"))
                 fixture = Fixture(args, work, base, ssh, postmaster)
+                member = plan_query(io.pg, """SELECT count(*),count(*) FILTER (WHERE u.is_admin),
+                       count(*) FILTER (WHERE u.id=r.owner_user_id),
+                       count(*) FILTER (WHERE EXISTS (SELECT 1 FROM live_repo_access a
+                           WHERE a.repo_id=r.id AND a.user_id=u.id AND a.access_level=3))
+                    FROM repositories r JOIN users u ON u.username='bench'||((substring(r.name from '-push-([0-7])$'))::int%3)::text
+                    WHERE r.name ~ '^bench-[a-f0-9]+-push-[0-7]$'""")
+                meta["membership"] = member
+                assert member == ("8|0|8|0" if meta["role"] == "owner" else "8|0|0|8")
                 meta.update(setup_seconds=time.monotonic() - start, users=len(fixture.accounts),
                             prefix=fixture.prefix)
                 print(f"Setup: {meta['setup_seconds']:.2f}s; {meta['users']} users; prefix={fixture.prefix}",

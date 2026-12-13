@@ -1,4 +1,4 @@
-name: Team pushes with concurrent reads and workflow admission
+name: PostgreSQL planning for owners and invited collaborators
 on:
   push:
     branches: [codeyard-push-bench]
@@ -13,21 +13,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        engine: [sqlite, postgres]
-        layout: [isolated, branches]
+        order: [forward, reverse]
         first: [http, ssh]
     env:
       PG_MAJOR: "19"
       FIRST: ${{ matrix.first }}
-      ENGINE: ${{ matrix.engine }}
-      LAYOUT: ${{ matrix.layout }}
+      ENGINE: postgres
+      LAYOUT: isolated
+      ROLE_ORDER: ${{ matrix.order }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           lfs: true
           persist-credentials: false
       - name: Install matching PostgreSQL server and client
-        if: matrix.engine == 'postgres'
         run: |
           set -euo pipefail
           key="$RUNNER_TEMP/pgdg.asc"
@@ -54,7 +53,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: team-${{ matrix.engine }}-${{ matrix.layout }}-${{ matrix.first }}
+          name: roles-${{ matrix.order }}-${{ matrix.first }}
           path: push-bench/results/
           retention-days: 14
           if-no-files-found: error
