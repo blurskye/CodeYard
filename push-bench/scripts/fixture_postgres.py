@@ -130,7 +130,15 @@ def disposable_database(url):
         if status != 0:
             raise PostgresFixtureError("benchmark database already exists" if collision
                                        else "could not confirm creation of benchmark database")
-        yield database_url(url, name)
+        candidate = database_url(url, name)
+        owned_postgres(Postgres(candidate), candidate)
+        setting = {"auto": None, "generic": "plan_cache_mode = force_generic_plan",
+                   "nojit": "jit = off"}[os.environ["PLAN_MODE"]]
+        if setting:
+            status, _ = pg.query(limit, f'ALTER DATABASE "{name}" SET {setting}')
+            if status != 0:
+                raise PostgresFixtureError("cannot set test database plan mode")
+        yield candidate
     except BaseException as error:
         failure = error
         raise

@@ -398,6 +398,57 @@ def queue_sample(query):
     raise BenchError(f"could not sample push queue: {failure} after 3 attempts")
 
 
+def plan_query(pg,*sql):
+    status, value=pg.query("SET statement_timeout='10s'",*sql,timeout=20)
+    if status != 0:
+        raise BenchError("plan counter error")
+    return value.strip()
+
+
+def plan_init(pg):
+    plan_query(pg,"CREATE EXTENSION pg_stat_statements SCHEMA public")
+
+
+def plan_reset(pg):
+    plan_query(pg,"SELECT public.pg_stat_statements_reset(0::oid,oid,0::bigint) FROM pg_database WHERE datname=current_database()")
+
+
+def plan_stats(pg):
+    # Only constant family labels, integer lengths and timing totals leave PostgreSQL.
+    families=['git_push_repo_authority','effective_repo_access','team_ancestors',
+              'repositories_with_live_engagement','post_receive','repository_ref_tips',
+              'repository_default_tips','personal_access_tokens','notification_fanout',
+              'workflow','webhook','dependency','repositories','users','ssh_keys']
+    label=' '.join(f"WHEN position('{s}' in lower(query))>0 THEN '{s}'" for s in families)
+    label = ("WHEN position('k.public_key as key, k.key_type, k.fingerprint' in lower(query))>0 "
+             "AND position('left join personal_access_tokens' in lower(query))>0 "
+             "THEN 'direct_git_grant' " + label)
+    fields=['calls','plans','total_plan_time','total_exec_time','jit_functions','jit_ms',
+            'generic_plan_calls','custom_plan_calls','wal_bytes','shared_blks_read']
+    totals=','.join('sum('+s+')' for s in fields)
+    value=plan_query(pg,f"""
+      WITH s AS MATERIALIZED (
+          SELECT CASE {label} ELSE 'other' END AS family,length(query) AS size,
+                 calls,plans,total_plan_time,total_exec_time,jit_functions,
+                 generic_plan_calls,custom_plan_calls,wal_bytes,shared_blks_read,
+                 jit_generation_time+jit_inlining_time+jit_optimization_time+jit_emission_time AS jit_ms
+            FROM public.pg_stat_statements
+           WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database())
+             AND toplevel AND query IS NOT NULL AND (calls>0 OR plans>0)
+      ), ranked AS (
+          SELECT * FROM s ORDER BY (family='direct_git_grant') DESC,
+                                   total_plan_time+total_exec_time DESC LIMIT 48
+      )
+      SELECT json_build_array(
+          json_build_array(current_setting('plan_cache_mode'),current_setting('jit'),
+                           current_setting('pg_stat_statements.track_planning'),current_setting('pg_stat_statements.track'),
+                           current_setting('server_version_num'),pg_jit_available()),
+          (SELECT json_build_array({totals}) FROM s),
+          (SELECT json_agg(json_build_array(family,size,{','.join(fields)}) ORDER BY total_plan_time+total_exec_time DESC) FROM ranked))
+    """)
+    return json.loads(value)
+
+
 class DatabaseIo:
     def __init__(self, work, url):
         self.counter = work / "db-io.bin"
@@ -801,6 +852,8 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
         remaining = target - time.monotonic()
         if remaining > 0:
             time.sleep(remaining)
+    if io and io.url:
+        plan_reset(io.pg)
     with ThreadPoolExecutor(max_workers=count) as pool:
         try:
             pending = [pool.submit(client, index, state) for index, state in clients]
@@ -845,6 +898,7 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
         final_ticks, pages, final_own = proc_tree(pid) if pid else (0, 0, 0)
         pg_cpu = (max(0, proc_tree(fixture.postmaster)[0] - pg_ticks) / tick_hz
                   if pg_ticks is not None else None)
+    plans = plan_stats(io.pg) if io and io.url else None
     server_own = (final_own - own) / tick_hz if pid else None
     cpu = (final_ticks - ticks) / tick_hz if pid else None
     if cpu is not None and cpu < 0:
@@ -874,7 +928,7 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
                     else:
                         verified_late += 1
     successes = len(values) + drained["ok"]
-    row = dict(transport=transport, operation=operation, clients=count,
+    row = dict(plans=plans, transport=transport, operation=operation, clients=count,
                prepared_clients=len(clients), completed=len(values),
                rate=len(values) / args.seconds, ms=latency(values), errors=dict(errors),
                drain=dict(drained), wall_seconds=after - started, load=load, server_cpu_seconds=cpu,
@@ -1177,6 +1231,9 @@ def main(args):
                 count_db_io=args.count_db_io, count_statements=args.count_statements,
                 receive_slots=args.receive_slots, replay_workers=args.replay_workers,
                 postgres_pool=args.postgres_pool)
+    meta.update(plan_mode=os.environ["PLAN_MODE"], order=os.environ["WIRE_ORDER"])
+    if meta["order"] == "ssh-first":
+        args.transport.reverse()
     prove = {"configuration": meta, "rows": []}
     print(json.dumps(meta, sort_keys=True), flush=True)
     with tempfile.TemporaryDirectory(prefix="cy-bench-") as directory:
@@ -1188,6 +1245,7 @@ def main(args):
                 postmaster = None
                 if io and url:
                     postmaster = io.postmaster
+                    plan_init(io.pg)
                 elif url and args.postgres_env == "GITSERV_TEST_DATABASE_URL":
                     try:
                         _, postmaster, _ = owned_postgres(Postgres(url), url)

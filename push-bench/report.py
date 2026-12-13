@@ -1,5 +1,6 @@
 """Summarize independently verified ACKs; show failed attempts and late ACKs separately."""
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -17,4 +18,19 @@ for row in data["rows"]:
     assert on_time == row["completed"] and late == row["drain"].get("ok", 0)
     assert not row["unverified"] and not row["queue_pending_after_drain"]
     assert row["queue_dead_after"] == row["queue_dead_before"] == 0
-assert [row["transport"] for row in data["rows"]] == ["http", "ssh"]
+    settings, totals, ranked = row["plans"]
+    assert int(settings[4]) // 10000 == int(os.environ["PG_MAJOR"])
+    mode = os.environ["PLAN_MODE"]
+    assert settings[0] == ("force_generic_plan" if mode == "generic" else "auto")
+    assert settings[1:4] == ["off" if mode == "nojit" else "on", "on", "top"]
+    assert totals[0] > 0 and totals[1] > 0 and ranked
+    print("calls plans plan_ms exec_ms jit_functions jit_ms generic custom wal_bytes blocks_read")
+    print("plan counters", settings, "per ACK", [round(v/(on_time+late), 2) for v in totals])
+    for stat in ranked:
+        if stat not in ranked[:5] and stat[0] != "direct_git_grant":
+            continue
+        print(stat[:2], [round(v/(on_time+late), 2) for v in stat[2:]])
+expected = ["http", "ssh"]
+if os.environ["WIRE_ORDER"] == "ssh-first":
+    expected.reverse()
+assert [row["transport"] for row in data["rows"]] == expected

@@ -35,7 +35,8 @@ cp runtime.sha256 inputs.sha256 "$out/"
 (cd "$work"; sha256sum --strict -c "$out/runtime.sha256")
 export CI_ACT_BINARY="$work/act" WEBUI_DIST="$work/webui" bin="$work/codeyard"
 if [[ $ENGINE == postgres ]]; then
-    PG_BIN=$(pg_config --bindir)
+    [[ $PG_MAJOR == 19 ]]
+    PG_BIN="/usr/lib/postgresql/$PG_MAJOR/bin"
     export PG_BIN
     "$PG_BIN/postgres" --version | tee -a "$out/host.txt"
     TMPDIR=/tmp bash scripts/builder-test.sh env TMPDIR="$work" bash sweep.sh

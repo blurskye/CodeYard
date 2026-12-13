@@ -7,10 +7,15 @@ if [[ $ENGINE == postgres ]]; then
     args+=(--postgres-env GITSERV_TEST_DATABASE_URL)
 fi
 # A fresh server and database for each round. The protocols run serially.
-for round in control 1 2 3; do
+for round in control 1 2 3 generic nojit; do
+    export PLAN_MODE=auto WIRE_ORDER="$FIRST-first"
     seconds=60
     count=8
     if [[ $round == control ]]; then seconds=12; count=1; fi
+    if [[ $round == generic || $round == nojit ]]; then
+        PLAN_MODE=$round
+        seconds=30
+    fi
     path="$TMPDIR/$round"
     echo "Starting $ENGINE $LAYOUT C$count round $round at $(date -u)"
     code=0
