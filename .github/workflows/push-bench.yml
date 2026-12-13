@@ -44,7 +44,9 @@ jobs:
           sudo apt-get "${apt_opts[@]}" update
           sudo install -d /etc/postgresql-common/createcluster.d
           echo "create_main_cluster = false" | sudo tee /etc/postgresql-common/createcluster.d/99-codeyard.conf
-          sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends "postgresql-$PG_MAJOR" "postgresql-client-$PG_MAJOR"
+          sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends "postgresql-$PG_MAJOR" "postgresql-client-$PG_MAJOR" "postgresql-$PG_MAJOR-jit"
+          dpkg-query -W "postgresql-$PG_MAJOR" "postgresql-$PG_MAJOR-jit"
+          test -s "/usr/lib/postgresql/$PG_MAJOR/lib/llvmjit.so"
       - name: Measure pushes, reads and durable workflow admission
         working-directory: push-bench
         run: |
