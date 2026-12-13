@@ -1,50 +1,36 @@
-"""Summarize independently verified ACKs; show failed attempts and late ACKs separately."""
+"""Require exact Git and workflow receipts, including the tail after each window."""
 import json
 import os
 from pathlib import Path
 import sys
 
-path = Path(sys.argv[1])
-data = json.loads(path.read_text())
-seconds = data["configuration"]["window_seconds"]
-for row in data["rows"]:
-    on_time, late = row["verified"], row["verified_late"]
-    elapsed = row["wall_seconds"] + row["queue_drain_seconds"]
-    print(f"{row['transport']} C{row['clients']} verified={on_time} late={late} "
-          f"verified/s={on_time / seconds:.3f} batch/s={(on_time + late) / elapsed:.3f} "
-          f"p95_ms={row['ms'][1]} pending={row['queue_pending']} "
-          f"drain_s={row['queue_drain_seconds']:.3f} errors={row['errors']} tail={row['drain']}")
-    assert data["configuration"]["replay_workers"] == int(os.environ["REPLAY_WORKERS"])
-    assert not row["errors"] and set(row["drain"]) <= {"ok"}
-    assert row["prepared_clients"] == row["clients"] == 8
-    assert on_time == row["completed"] > 0 and late == row["drain"].get("ok", 0) <= 8
-    assert not row["unverified"] and not row["queue_pending_after_drain"]
-    assert row["queue_dead_after"] == row["queue_dead_before"] == 0
-    if data["configuration"]["database"] == "sqlite":
-        assert not row["plans"] and row["cpu_per_accepted"]["postgres"] is None
-        continue
-    states = row["queue_stages"]
-    print("seconds prepared staged replay search profiles leased delayed repeated")
-    print("boundary", states[11], "after clients", states[12], "final", states[-1])
-    assert all(sum(s[1:6]) == point[2] for s, point in zip(states, row["queue_series"]))
-    assert sum(states[12][1:6]) == row["queue_pending"]
-    assert sum(states[-1][1:6]) == row["queue_pending_after_drain"]
-    settings, totals, ranked = row["plans"]
-    assert int(settings[4]) // 10000 == int(os.environ["PG_MAJOR"])
-    assert data["configuration"]["statement_cache"] == int(os.environ["CACHE_CAP"])
-    assert settings[7] > 0 and settings[8] > 0
-    mode = os.environ["PLAN_MODE"]
-    assert settings[0] == ("force_generic_plan" if mode == "generic" else "auto")
-    assert settings[1:4] == ["off", "on", "top"]
-    assert settings[6] == ("1" if mode == "ordered" else "8")
-    assert totals[0] > 0 and totals[1] > 0 and ranked
-    print("calls plans plan_ms exec_ms jit_functions jit_ms generic custom wal_bytes blocks_read")
-    print("plan counters", settings, "per ACK", [round(v/(on_time+late), 2) for v in totals])
-    for stat in ranked:
-        if stat not in ranked[:5] and stat[0] != "direct_git_grant":
-            continue
-        print(stat[:2], [round(v/(on_time+late), 2) for v in stat[2:]])
-expected = ["http", "ssh"]
-if os.environ["WIRE_ORDER"] == "ssh-first":
-    expected.reverse()
-assert [row["transport"] for row in data["rows"]] == expected
+data = json.loads(Path(sys.argv[1]).read_text())
+c = data["configuration"]
+assert __debug__ and sys.flags.isolated
+assert c["database"] == os.environ["ENGINE"] and c["topology"] == os.environ["LAYOUT"]
+assert c["users"] == 3 and c["available_cpus"] == 4 and c["window_seconds"] == 60
+assert c["statement_cache"] == "server-default"
+assert c["replay_workers"] is c["postgres_pool"] is c["receive_slots"] is None
+if c["database"] == "postgres":
+    print("postgres settings", c["settings"])
+    assert c["settings"] == ["190000", "auto", "on", "on", "on", "on"]
+for r in data["rows"]:
+    on, late, n = r["verified"], r["verified_late"], r["clients"]
+    elapsed = r["wall_seconds"] + r["queue_drain_seconds"]
+    print(f"{r['transport']} C{n} verified={on} late={late} verified/s={on/60:.3f} "
+          f"batch/s={(on+late)/elapsed:.3f} p95_ms={r['ms'][1]} pending={r['queue_pending']} "
+          f"drain_s={r['queue_drain_seconds']:.3f} errors={r['errors']} tail={r['drain']} "
+          f"reads={r['reads']} workflow={r['workflow']}")
+assert [(r["transport"], r["clients"]) for r in data["rows"]] == [
+    (wire, n) for wire in (["http", "ssh"] if os.environ["FIRST"] == "http" else ["ssh", "http"])
+    for n in (1, 3, 8)]
+for r in data["rows"]:
+    n = r["clients"]
+    assert r["prepared_clients"] == n and not r["errors"] and set(r["drain"]) <= {"ok"}
+    assert r["verified"] == r["completed"] > 0 and r["verified_late"] == r["drain"].get("ok", 0) <= n
+    assert not r["unverified"] and not r["queue_pending_after_drain"]
+    assert r["queue_dead_after"] == r["queue_dead_before"] == 0
+    assert r["reads"]["ok"] > 0 and not r["reads"]["errors"]
+    w = r["workflow"]
+    assert w["expected"] == w["found"] > 0 and not w["missing"] and not w["unexpected"]
+    assert w["states"] == {"queued": w["found"]}

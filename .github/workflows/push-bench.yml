@@ -1,4 +1,4 @@
-name: Bare Git, SQLite and PostgreSQL 19 push costs
+name: Team pushes with concurrent reads and workflow admission
 on:
   push:
     branches: [codeyard-push-bench]
@@ -13,18 +13,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        order: [forward, reverse]
+        engine: [sqlite, postgres]
+        layout: [isolated, branches]
         first: [http, ssh]
     env:
       PG_MAJOR: "19"
       FIRST: ${{ matrix.first }}
-      SWEEP_ORDER: ${{ matrix.order }}
+      ENGINE: ${{ matrix.engine }}
+      LAYOUT: ${{ matrix.layout }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           lfs: true
           persist-credentials: false
       - name: Install matching PostgreSQL server and client
+        if: matrix.engine == 'postgres'
         run: |
           set -euo pipefail
           key="$RUNNER_TEMP/pgdg.asc"
@@ -44,17 +47,14 @@ jobs:
           sudo install -d /etc/postgresql-common/createcluster.d
           echo "create_main_cluster = false" | sudo tee /etc/postgresql-common/createcluster.d/99-codeyard.conf
           sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends "postgresql-$PG_MAJOR" "postgresql-client-$PG_MAJOR"
-      - name: Verify binaries and measure file and loopback Git pushes
+      - name: Measure pushes, reads and durable workflow admission
         working-directory: push-bench
-        env:
-          ENGINE: postgres
-          LAYOUT: isolated
         run: bash run.sh
       - name: Upload measurements
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: controls-${{ matrix.order }}-${{ matrix.first }}
+          name: team-${{ matrix.engine }}-${{ matrix.layout }}-${{ matrix.first }}
           path: push-bench/results/
           retention-days: 14
           if-no-files-found: error

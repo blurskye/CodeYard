@@ -42,7 +42,7 @@ if [[ $ENGINE == postgres ]]; then
     "$PG_BIN/postgres" --version | tee -a "$out/host.txt"
     TMPDIR=/tmp bash scripts/builder-test.sh env TMPDIR="$work" bash sweep.sh || code=$?
 else
-    TMPDIR="$work" bash sweep.sh
+    TMPDIR="$work" bash sweep.sh || code=$?
 fi
 (cd "$work"; sha256sum --strict -c "$out/runtime.sha256")
 (cd "$out"; sha256sum -- *.json *.txt *.tsv inputs.sha256 runtime.sha256 > receipt.sha256)
