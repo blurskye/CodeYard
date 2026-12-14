@@ -1,4 +1,4 @@
-"""Disposable full-schema Codeyard notification admission and concurrent writers diagnostic."""
+"""Disposable full-schema Codeyard notification sparse pending index and charged writes diagnostic."""
 from contextlib import closing
 from pathlib import Path
 import subprocess as sp
@@ -69,7 +69,8 @@ def sample(work,url,conn,mode):
         "INSERT INTO post_receive_repo_capacity(repo_id,pending) SELECT id,0 FROM repositories"])
     assert run("SELECT count(*),min(id),max(id) FROM repositories")=="64|1|64"
     values=dict(mode=mode,version=version,marks=[],checks=[],locks=[],writes=[])
-    parts={'scan':0,'single':1,'split':16}[mode]
+    parts={'scan':0,'single':1,'split':16,'keys':1}[mode]
+    compact=mode=='keys'
     if parts:
         tx(config[engine][mode])
     tx(["INSERT INTO organizations(name) VALUES('fixture-org')"])
@@ -79,7 +80,15 @@ def sample(work,url,conn,mode):
         actual=run(counts)
         assert int(actual.split('|')[0])==n,(phase,n,actual)
         ledger=''
-        if parts:
+        if compact:
+            projected="""SELECT org_id IS NOT NULL,coalesce(repo_id,org_id),occurrence
+                         FROM notification_fanout WHERE state='pending'"""
+            exact="SELECT organization,scope,occurrence FROM notification_pending"
+            assert run("SELECT count(*) FROM ("+projected+" EXCEPT "+exact+")")=='0'
+            assert run("SELECT count(*) FROM ("+exact+" EXCEPT "+projected+")")=='0'
+            ledger=run("SELECT count(*) FROM notification_pending")
+            assert ledger==str(n)
+        elif parts:
             ledger=run(f"""WITH occupied AS (SELECT coalesce(repo_id,org_id)%{parts} AS slot,count(*) AS cnt
                  FROM notification_fanout WHERE state='pending' GROUP BY coalesce(repo_id,org_id)%{parts})
                  SELECT count(*),sum(b.pending),sum(b.budget),sum(abs(b.pending-coalesce(o.cnt,0)))
@@ -229,6 +238,23 @@ def sample(work,url,conn,mode):
         tx(['ANALYZE notification_fanout'])
         measure('global',n)
         if n==5000:competition('half',5000)
+        if n==5000:
+            for length in [32,96]:
+                keys=[(f'repository:{i}:'+('x'*length))[:length] for i in range(1,65)]
+                assert len(set(keys))==64 and all(len(k)==length for k in keys)
+                data_writes('add'+str(length),[event(k,i) for i,k in enumerate(keys,1)])
+                check('added'+str(length),5064)
+                data_writes('finish'+str(length),[f"UPDATE notification_fanout SET state='done' WHERE occurrence='{k}'" for k in keys])
+                check('finished'+str(length),5000)
+        if n==9999:
+            competition('last',n)
+            if compact:
+                code=conn.execute('EXPLAIN '+probe).fetchmany(4096)
+                assert len(code)<4096 and any(c[1]=='Count' for c in code)
+                values['opcount']=sum(c[1]=='Count' for c in code)
+                plan=conn.execute("EXPLAIN QUERY PLAN SELECT 1 FROM notification_pending WHERE organization=0 AND scope=1 LIMIT 1 OFFSET 256").fetchmany(5)
+                assert any("USING PRIMARY KEY" in c[3] for c in plan)
+                values['scope_plan']=plan
     tx([event('global-last')])
     tx([event('global-last')+' ON CONFLICT(occurrence) DO NOTHING'])
     tx([event('global-extra',2)],refuse=True)
@@ -248,7 +274,7 @@ def main():
     args=bench.parse_args()
     pg=os.environ.get("GITSERV_TEST_DATABASE_URL")
     assert bool(pg)==postgres and args.binary and not args.url
-    modes=['scan','single']+(['split'] if postgres else [])
+    modes=['scan']+(['split'] if postgres else ['single','keys'])
     for mode in (reversed(modes) if reverse else modes):
         print('start',mode)
         with tempfile.TemporaryDirectory() as temp, bench.disposable_database(pg) as url:
