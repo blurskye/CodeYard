@@ -49,6 +49,13 @@ def sql_seed():
              SELECT u.id,'copy-'||r.name,'/owned/copy-'||r.name||'.git',TRUE,r.id,r.id
              FROM repositories r JOIN users a ON a.id=r.owner_user_id JOIN users u ON u.username='sample-2'
              WHERE a.username='sample-1' AND r.name<>'project-5119' ORDER BY r.id LIMIT 256"""
+    # Thirty-two thousand unrelated follows, with 1 in 64 pairs blocked.
+    for i in range(0, 64, 4):
+        yield f"""INSERT INTO social_pairs(lo_id,hi_id,follow_lo_hi,block_hi_lo)
+                  SELECT a.id,b.id,((b.id-a.id)%64<>0),((b.id-a.id)%64=0) FROM users a JOIN users b
+                  ON b.id>a.id AND b.id<=a.id+64 WHERE a.username LIKE 'sample-%' AND b.username LIKE 'sample-%'
+                  AND a.username NOT IN ('sample-1','sample-2') AND b.username NOT IN ('sample-1','sample-2')
+                  AND a.id%64 BETWEEN {i} AND {i+3}"""
     yield """INSERT INTO repo_access(repo_id,user_id,access_level)
              SELECT r.id,u.id,3 FROM repositories r JOIN users a ON a.id=r.owner_user_id
              JOIN users u ON u.username='sample-2' WHERE a.username='sample-1' AND r.name='project-5119'"""
@@ -56,7 +63,7 @@ def sql_seed():
 
 def states():
     for ix in ([True, False] if reverse else [False, True]):
-        yield ix, (ddl if ix else "DROP INDEX repo_personal_fork_lookup" if reverse else "SELECT 1")
+        yield ix, (list(ddl.values()) if ix else ["DROP INDEX " + key for key in ddl] if reverse else [])
 
 
 def pg_probe(db, work):
@@ -80,9 +87,10 @@ def pg_probe(db, work):
     result.update(actor=actor, rows=count, forks=forks)
     vals = f"('SAMPLE-1','Project-5119',{actor},'offline-fixture','unused')"
     for indexed, change in states():
-        run(change + "; ANALYZE users; ANALYZE repositories; ANALYZE repo_access; ANALYZE publication_keys;")
+        run("; ".join(change + ["ANALYZE users; ANALYZE repositories; ANALYZE repo_access; ANALYZE social_pairs; ANALYZE social_pair_projections;"]))
+        result["social"] = list(map(int, run("SELECT count(*),count(*) FILTER (WHERE block_hi_lo) FROM social_pairs;").split("|")))
         if indexed:
-            result["index_bytes"] = int(run("SELECT pg_relation_size('repo_personal_fork_lookup');"))
+            result["index_bytes"] = {k: int(run(f"SELECT pg_relation_size('{k}');")) for k in ddl}
         for label in sorted(queries, reverse=reverse):
             sql = queries[label]
             expected = run(f"PREPARE check_page(text,text,bigint,text,text) AS "
@@ -127,12 +135,14 @@ def lite_probe(conn):
     result.update(actor=actor, rows=count, forks=forks)
     vals = {"1": "SAMPLE-1", "2": "Project-5119", "3": actor, "4": "offline-fixture", "5": "unused"}
     for indexed, change in states():
-        conn.execute(change)
-        for table in ("users", "repositories", "repo_access", "publication_keys"):
+        for stmt in change:
+            conn.execute(stmt)
+        for table in ("users", "repositories", "repo_access", "social_pairs"):
             conn.execute("ANALYZE " + table)
+        result["social"] = conn.execute("SELECT count(*),sum(block_hi_lo) FROM social_pairs").fetchone()
         if indexed:
-            result["index_bytes"] = conn.execute(
-                "SELECT sum(pgsize) FROM dbstat WHERE name='repo_personal_fork_lookup'").fetchone()[0]
+            result["index_bytes"] = {k: conn.execute(
+                "SELECT sum(pgsize) FROM dbstat WHERE name=?", (k,)).fetchone()[0] for k in ddl}
         for label in sorted(queries, reverse=reverse):
             sql = queries[label]
             plan = conn.execute("EXPLAIN QUERY PLAN " + sql, vals).fetchall()
@@ -176,6 +186,7 @@ def main():
             uri = (work / "state" / "gitserv.db").as_uri() + "?mode=rw"
             with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
                 lite_probe(conn)
+    assert result["social"][0] > 30000 and result["social"][1] >= 440
     assert len(result["plans"]) == 2 * len(queries)
     (out / "plans.json").write_text(json.dumps(result, sort_keys=True) + "\n")
 
