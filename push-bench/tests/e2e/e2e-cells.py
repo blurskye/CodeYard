@@ -236,6 +236,7 @@ class Deployment:
         self.command("directory", "cell", "directory", "initialize")
         for index, name in enumerate(("zero", "one")):
             self.command(name, "cell", "initialize", "--prefix", index)
+            self.command(name, "cell", "search-enable")
             self.register(index, opened=index == 0)
         self.command("directory", "cell", "directory", "router-key", "--public-key", self.keys["router"]["NODE_PUBLIC_KEY"])
         self.start("directory", "cell", "directory", "serve", "--address", self.directory_address)
