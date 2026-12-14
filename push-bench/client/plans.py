@@ -65,6 +65,10 @@ def sql_seed():
              SELECT 'user',a.id,a.id,b.id,CASE WHEN b.id=a.id+6 THEN 1 ELSE
                 (SELECT max(block_gen) FROM watches) END FROM users a JOIN users b
              ON b.id BETWEEN a.id+4 AND a.id+6 WHERE a.username='sample-1'"""
+    # Many relationships belonging to the owner are follows only.
+    yield """INSERT INTO social_pairs(lo_id,hi_id,follow_lo_hi)
+             SELECT a.id,b.id,TRUE FROM users a JOIN users b ON b.id>a.id+4
+             WHERE a.username='sample-1' AND b.username LIKE 'sample-%'"""
     # Keep unrelated users dense in both directions. Give a subset of
     # blocked pairs retained stamps so that scanning cutoffs also costs.
     for i in range(0,64,4):
@@ -75,7 +79,7 @@ def sql_seed():
                   AND a.username NOT IN ('sample-1','sample-2') AND b.username NOT IN ('sample-1','sample-2')
                   AND a.id%64 BETWEEN {i} AND {i+3}"""
     yield """INSERT INTO block_cutoffs(owner_kind,owner_id,owner_user_id,user_id,cutoff)
-             SELECT 'user',lo_id,lo_id,hi_id,1 FROM social_pairs WHERE hi_id-lo_id IN (16,32,48,64)"""
+             SELECT 'user',lo_id,lo_id,hi_id,1 FROM social_pairs WHERE block_lo_hi AND hi_id-lo_id IN (16,32,48,64)"""
 
 
 def states():
@@ -216,7 +220,7 @@ def main():
             uri = (work / "state" / "gitserv.db").as_uri() + "?mode=rw"
             with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
                 lite_probe(conn)
-    assert result["social"][0] == 30691 and min(result["social"][1:3]) > 3700 and result["social"][3] == 1891
+    assert result["social"][0] == 31200 and min(result["social"][1:3]) > 3700 and result["social"][3] == 1891
     assert len(result["plans"]) == 2 * len(queries)
     (out / "plans.json").write_text(json.dumps(result, sort_keys=True) + "\n")
 
