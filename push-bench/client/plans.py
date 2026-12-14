@@ -24,11 +24,12 @@ config = json.loads(Path(__file__).with_name("page-sql.json").read_bytes())[engi
 result = dict(engine=engine, order=order, revision=os.environ["GITHUB_SHA"],
               run=int(os.environ["GITHUB_RUN_ID"]), attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]),
               samples=[], sizes={})
-sizes=[0,1,8,32,128,2048]
-owners=['few','dense']
+sizes=[0,1,8,32,128,512,2048]
+owners=['few','dense','high','mirror']
+ids=dict(few=1,dense=2,high=4099,mirror=4100)
 
 def fixtures():
-    yield """WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4098)
+    yield """WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4100)
         INSERT INTO users(username) SELECT 'bench-user-'||i FROM n ORDER BY i"""
     yield """INSERT INTO sessions(id,user_id,expires_at)
         SELECT 'session-fixture',id,'2099-01-01T00:00:00.000000Z' FROM users WHERE username='bench-user-3'"""
@@ -36,7 +37,7 @@ def fixtures():
         for n in sizes:
             yield f"""INSERT INTO repositories(owner_user_id,name,disk_path)
                 SELECT id,'{owner}-{n}','/fixture/{owner}-{n}.git' FROM users
-                WHERE username='bench-user-{owners.index(owner)+1}'"""
+                WHERE username='bench-user-{ids[owner]}'"""
             if n:
                 for tbl in ['stars','watches']:
                     cols,expression=('','') if tbl=='stars' else (',level',",CASE WHEN (u.id-a.id)%7=0 THEN 'ignoring' WHEN (u.id-a.id)%3=0 THEN 'custom' ELSE 'watching' END")
@@ -47,14 +48,20 @@ def fixtures():
     yield """INSERT INTO watches(repo_id,user_id,level)
         SELECT r.id,u.id,'ignoring' FROM repositories r JOIN users a ON a.username='bench-user-2'
         JOIN users u ON u.id BETWEEN a.id+2049 AND a.id+4096
-        WHERE r.name IN ('dense-1','few-1','dense-32','few-32')"""
+        WHERE r.name IN ('dense-1','few-1','dense-32','few-32','high-1','high-32','mirror-1','mirror-32')"""
     for owner in owners:
         bound=6 if owner=='few' else 4096
         pair=f"""FROM users a JOIN users b ON b.username='bench-user-2'
              JOIN users u ON u.id BETWEEN b.id+1 AND b.id+{bound}
-             WHERE a.username='bench-user-{owners.index(owner)+1}'"""
-        yield f"""INSERT INTO social_pairs(lo_id,hi_id,block_lo_hi,block_hi_lo)
-                SELECT a.id,u.id,((u.id-b.id)%4<>2),TRUE {pair} AND (u.id-b.id)%2=0"""
+             WHERE a.username='bench-user-{ids[owner]}'"""
+        ends='u.id,a.id' if owner in ('high','mirror') else 'a.id,u.id'
+        if postgres and owner=='mirror':
+            yield f"""INSERT INTO social_pair_projections(lo_id,hi_id,home_epoch,pair_seq,
+                    follow_lo_hi,follow_hi_lo,block_lo_hi,block_hi_lo)
+                SELECT {ends},0,1,FALSE,FALSE,((u.id-b.id)%4<>2),TRUE {pair} AND (u.id-b.id)%2=0"""
+        else:
+            yield f"""INSERT INTO social_pairs(lo_id,hi_id,block_lo_hi,block_hi_lo)
+                SELECT {ends},((u.id-b.id)%4<>2),TRUE {pair} AND (u.id-b.id)%2=0"""
         yield f"""INSERT INTO block_cutoffs(owner_kind,owner_id,owner_user_id,user_id,cutoff)
                 SELECT 'user',a.id,a.id,u.id,(SELECT MAX(block_gen) FROM watches)
                 {pair} AND (u.id-b.id)%3=0"""
@@ -66,10 +73,10 @@ def fixtures():
         INSERT INTO social_pairs(lo_id,hi_id,follow_lo_hi)
         SELECT a.id,b.id,TRUE FROM users a CROSS JOIN delta
         JOIN users b ON b.id=a.id+delta.n
-        WHERE a.id>=(SELECT id FROM users WHERE username='bench-user-3')"""
+        WHERE a.id>=(SELECT id FROM users WHERE username='bench-user-3') AND b.id<=(SELECT id FROM users WHERE username='bench-user-4098')"""
     yield """INSERT INTO repo_access(repo_id,user_id,access_level)
         SELECT r.id,u.id,3 FROM repositories r JOIN users u ON u.username='bench-user-3'
-        WHERE r.name LIKE 'dense-%' OR r.name LIKE 'few-%'"""
+        WHERE r.name LIKE 'dense-%' OR r.name LIKE 'few-%' OR r.name LIKE 'high-%' OR r.name LIKE 'mirror-%'"""
     # Resolve all deferred fixture work before changing indexes.
     if postgres:
         yield 'SET CONSTRAINTS ALL IMMEDIATE'
@@ -106,23 +113,25 @@ def probe(work, url, conn):
     result['version']=version
     grants=run('SELECT count(*) FROM repo_access WHERE access_level=3')
     result['grants']=int(grants) if postgres else grants[0][0]
-    assert result['grants']==12
+    assert result['grants']==28
     pairs=run("SELECT count(*) FROM social_pairs")
     result['pairs']=int(pairs) if postgres else pairs[0][0]
-    assert result['pairs']==2051+4096*8-36
+    assert result['pairs']==2051+4096*8-36+(2048 if postgres else 4096)
+    result['mirrors']=int(run('SELECT count(*) FROM social_pair_projections')) if postgres else 0
+    assert result['mirrors']==(2048 if postgres else 0)
     n=run("SELECT count(*) FROM watches WHERE level='ignoring'")
     result['ignored']=int(n) if postgres else n[0][0]
-    assert result['ignored']==8192+2*sum(size//7 for size in sizes)
-    result['rows']=2060
+    assert result['ignored']==16384+4*sum(size//7 for size in sizes)
+    result['rows']=2076
     rows=run("SELECT count(*) FROM repositories")
     assert (int(rows) if postgres else rows[0][0])==result['rows']
     n=run("SELECT COUNT(*) FROM scope_denials")
     result['denials']=int(n) if postgres else n[0][0]
-    assert result['denials']==(2048+3)*2+1365+2
+    assert result['denials']==(2048*3+3)*2+1365*3+2
     v=run("SELECT id FROM users WHERE username='bench-user-3'")
     actor=int(v) if postgres else v[0][0]
     for owner in sorted(owners,reverse=reverse):
-        handle='BENCH-USER-'+str(owners.index(owner)+1)
+        handle='BENCH-USER-'+str(ids[owner])
         for label in sorted(config['queries'],reverse=reverse):
             sql=config['queries'][label]
             for shape in sorted(sizes,reverse=reverse):
@@ -152,7 +161,7 @@ def probe(work, url, conn):
                         plans.append(json.loads(path.read_bytes())[0])
                         path.unlink()
                     plan=plans[-1]["Plan"]
-                    if owner!='dense' or shape not in [1,2048]:
+                    if owner=='few' or shape!=2048:
                         plan={k:plan[k] for k in ['Actual Rows','Shared Hit Blocks','Shared Read Blocks']}
                     item.update(counters=counters,plan=plan,times=[[p["Planning Time"],p["Execution Time"]] for p in plans])
                 else:
