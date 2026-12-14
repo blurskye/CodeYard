@@ -56,6 +56,12 @@ def fixtures():
     yield """WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2048)
         INSERT INTO repositories(owner_user_id,name,disk_path)
         SELECT u.id,'other-'||i,'/other-'||i||'.git' FROM n JOIN users u ON u.username='bench-user-1'"""
+    # Unrelated follows should not mask the blocked-pair indexes.
+    yield """WITH RECURSIVE delta(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM delta WHERE n<8)
+        INSERT INTO social_pairs(lo_id,hi_id,follow_lo_hi)
+        SELECT a.id,b.id,TRUE FROM users a CROSS JOIN delta
+        JOIN users b ON b.id=a.id+delta.n
+        WHERE a.id>=(SELECT id FROM users WHERE username='bench-user-3')"""
     # Resolve all deferred fixture work before changing indexes.
     if postgres:
         yield 'SET CONSTRAINTS ALL IMMEDIATE'
@@ -90,6 +96,9 @@ def probe(work, url, conn):
             for sql in fixtures():
                 run(sql)
     result['version']=version
+    pairs=run("SELECT count(*) FROM social_pairs")
+    result['pairs']=int(pairs) if postgres else pairs[0][0]
+    assert result['pairs']==2051+4096*8-36
     result['rows']=2060
     rows=run("SELECT count(*) FROM repositories")
     assert (int(rows) if postgres else rows[0][0])==result['rows']
