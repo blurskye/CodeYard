@@ -1,4 +1,4 @@
-"""Disposable full-schema Codeyard notification sparse pending index and charged writes diagnostic."""
+"""Disposable full-schema Codeyard notification scope tickets and last-slot contention diagnostic."""
 from contextlib import closing
 from pathlib import Path
 import subprocess as sp
@@ -69,8 +69,8 @@ def sample(work,url,conn,mode):
         "INSERT INTO post_receive_repo_capacity(repo_id,pending) SELECT id,0 FROM repositories"])
     assert run("SELECT count(*),min(id),max(id) FROM repositories")=="64|1|64"
     values=dict(mode=mode,version=version,marks=[],checks=[],locks=[],writes=[])
-    parts={'scan':0,'single':1,'split':16,'keys':1}[mode]
-    compact=mode=='keys'
+    parts={'scan':0,'single':1,'split':16,'keys':1,'slots':1}[mode]
+    compact=mode in ('keys','slots')
     if parts:
         tx(config[engine][mode])
     tx(["INSERT INTO organizations(name) VALUES('fixture-org')"])
@@ -80,7 +80,16 @@ def sample(work,url,conn,mode):
         actual=run(counts)
         assert int(actual.split('|')[0])==n,(phase,n,actual)
         ledger=''
-        if compact:
+        if mode=='slots':
+            projected="""SELECT org_id IS NOT NULL,coalesce(repo_id,org_id),count(*)
+                         FROM notification_fanout WHERE state='pending' GROUP BY 1,2"""
+            exact="SELECT organization,scope,count(*) FROM notification_pending GROUP BY 1,2"
+            assert run("SELECT count(*) FROM ("+projected+" EXCEPT "+exact+")")=='0'
+            assert run("SELECT count(*) FROM ("+exact+" EXCEPT "+projected+")")=='0'
+            assert run("SELECT count(*) FROM ("+exact+" HAVING min(slot)<>1 OR max(slot)<>count(*))")=='0'
+            ledger=run("SELECT count(*) FROM notification_pending")
+            assert ledger==str(n)
+        elif compact:
             projected="""SELECT org_id IS NOT NULL,coalesce(repo_id,org_id),occurrence
                          FROM notification_fanout WHERE state='pending'"""
             exact="SELECT organization,scope,occurrence FROM notification_pending"
@@ -118,7 +127,7 @@ def sample(work,url,conn,mode):
                                       event('hold')+"; SELECT 'held';\n").encode())
                     proc.stdin.flush()
                     assert select.select([proc.stdout],[],[],15)[0] and proc.stdout.readline()==b'held\n'
-                    for other in (2,17):
+                    for other in ((1,2,17) if phase=='local-last' else (2,17)):
                         code,text=pg.query(script="SET lock_timeout='400ms'; SET statement_timeout='3s'; BEGIN;\n"+
                                            event('rival',other)+"; SELECT 'ok'; ROLLBACK;\n",timeout=5)
                         if code:
@@ -208,6 +217,8 @@ def sample(work,url,conn,mode):
     measure('global',0)
     tx([populate(1,255,'1','repo')])
     measure('repo',255)
+    # A same-scope competitor while its 256th slot is held; no writer may cross the cap.
+    competition('local-last',255)
     tx([event('last'),event('overflow')],refuse=True)
     check('multi-rollback',255)
     tx([event('last')])
@@ -252,7 +263,11 @@ def sample(work,url,conn,mode):
                 code=conn.execute('EXPLAIN '+probe).fetchmany(4096)
                 assert len(code)<4096 and any(c[1]=='Count' for c in code)
                 values['opcount']=sum(c[1]=='Count' for c in code)
-                plan=conn.execute("EXPLAIN QUERY PLAN SELECT 1 FROM notification_pending WHERE organization=0 AND scope=1 LIMIT 1 OFFSET 256").fetchmany(5)
+                probe_sql=("SELECT max(slot) FROM notification_pending WHERE organization=0 AND scope=1" if mode=='slots'
+                           else "SELECT 1 FROM notification_pending WHERE organization=0 AND scope=1 LIMIT 1 OFFSET 256")
+                plan=conn.execute("EXPLAIN QUERY PLAN "+probe_sql).fetchmany(5)
+                values['pages']=run("SELECT count(*),sum(pgsize),sum(payload) FROM dbstat WHERE name='notification_pending'")
+                assert int(values['pages'].split('|')[0])>0
                 assert any("USING PRIMARY KEY" in c[3] for c in plan)
                 values['scope_plan']=plan
     tx([event('global-last')])
@@ -274,7 +289,7 @@ def main():
     args=bench.parse_args()
     pg=os.environ.get("GITSERV_TEST_DATABASE_URL")
     assert bool(pg)==postgres and args.binary and not args.url
-    modes=['scan']+(['split'] if postgres else ['single','keys'])
+    modes=['scan']+(['split'] if postgres else ['keys','slots'])
     for mode in (reversed(modes) if reverse else modes):
         print('start',mode)
         with tempfile.TemporaryDirectory() as temp, bench.disposable_database(pg) as url:
