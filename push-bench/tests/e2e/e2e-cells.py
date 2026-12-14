@@ -88,10 +88,38 @@ class Deployment:
         result = self.operator(name, *arguments, env=env)
         secrets = [value for key, value in (self.settings[name] if env is None else env).items()
                    if key.endswith(("DATABASE_URL", "_KEY"))]
+        if result.returncode:
+            print("Operator failed", name, result.returncode, flush=True)
         assert result.returncode == 0, f"{name} operator failed: {diagnostic_tail(result.stderr, secrets, 3000)}"
         return result
 
+    def diagnose(self, name):
+        if name not in self.processes:
+            return
+        code = self.processes[name].poll()
+        text = self.diagnostic(name).lower()
+        vocabulary = """error warning panic panicked failed invalid missing required requires already
+        unsupported initialization denied key registration public private directory database postgres
+        lookup configuration version schema migration checksum sqlx permissions binding locked file
+        state runtime address refused cluster node connection timeout conflict network serve secret
+        router search cell range generation storage publication prefix server cannot must owner
+        identity not found stale mismatch unavailable listen ssh role setup pool filesystem
+        unavailable schema webui binary listener task column constraint null unique exists table
+        relation duplicate syntax type ambiguous prepared cache limit memory install path worker
+        initialize source codeyard command argument builtin unavailable permission space disk
+        writable startup read only expired malformed host reject url bind config transport
+        tls secure http localhost loopback local remote trusted fatal authentication
+        quorum node_key environment too long socket unix automatic shared credentials
+        pg_catalog transaction aborted overflow signature verify windows deadlock""".split()
+        words = set(vocabulary)
+        for line in text.splitlines()[-12:]:
+            labels = [k for k in re.findall(r"[a-z_]+", line) if k in words]
+            states = re.findall(r"\b(?:22|23|40|42|53|55)[a-z0-9]{3}\b", line)
+            if labels or states:
+                print("Startup", name, code, *labels[:25], *states[:3], flush=True)
+
     def start(self, name, *arguments):
+        print("Launch", name, flush=True)
         assert name not in self.processes
         log = (self.root / name / "server.log").open("a")
         self.logs.append(log)
@@ -127,6 +155,9 @@ class Deployment:
                 result = process.wait(timeout=hard)
             except subprocess.TimeoutExpired:
                 return failures + [f"{name} could not be reaped after SIGKILL"]
+        print("Shutdown", name, result, flush=True)
+        if result:
+            self.diagnose(name)
         del self.processes[name]
         expected = -signal.SIGKILL if signum == signal.SIGKILL else 0
         if result != expected:

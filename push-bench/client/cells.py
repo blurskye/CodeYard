@@ -999,7 +999,12 @@ def serve(tmp, output):
             env.update(CI_ACT_BINARY=os.environ["CI_ACT_BINARY"], NO_COLOR="1",
                        RUST_LOG="warn,push_outcome=debug")
         print("Starting deployment", flush=True)
-        dep.prepare()
+        try:
+            dep.prepare()
+        except BaseException:
+            for name in dep.processes:
+                dep.diagnose(name)
+            raise
         stage = "router"
         dep.register(0, opened=False)
         dep.register(1)
@@ -1111,5 +1116,14 @@ if __name__ == "__main__":
             steps.append([Path(tb.tb_frame.f_code.co_filename).name, tb.tb_lineno])
             tb = tb.tb_next
         print("FAILED", stage, type(err).__name__, steps[-12:], flush=True)
+        for _ in range(5):
+            err = err.__context__
+            if err is None:
+                break
+            tb, steps = err.__traceback__, []
+            while tb is not None:
+                steps.append([Path(tb.tb_frame.f_code.co_filename).name, tb.tb_lineno])
+                tb = tb.tb_next
+            print("Cause", stage, type(err).__name__, steps[-10:], flush=True)
         sys.exit(1)
     print("COMPLETE two native cells", flush=True)
