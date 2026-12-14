@@ -1,4 +1,4 @@
-"""Disposable full-schema Codeyard notification fungible credits and opposite-order writes diagnostic."""
+"""Disposable full-schema Codeyard notification concurrent completions and final-slot retries diagnostic."""
 from contextlib import closing
 from pathlib import Path
 import subprocess as sp
@@ -68,10 +68,11 @@ def sample(work,url,conn,mode):
       SELECT u.id,'fixture-'||i,'/fixture-'||i||'.git' FROM n JOIN users u ON u.username='bench0'""",
         "INSERT INTO post_receive_repo_capacity(repo_id,pending) SELECT id,0 FROM repositories"])
     assert run("SELECT count(*),min(id),max(id) FROM repositories")=="64|1|64"
-    values=dict(mode=mode,version=version,marks=[],checks=[],locks=[],writes=[],rebuild=[],damage=[],cycles=[])
-    parts={'scan':0,'single':1,'split':16,'credits':16,'keys':1,'slots':1}[mode]
-    flexible=mode=='credits'
-    layout=config['credits' if flexible else engine]
+    values=dict(mode=mode,version=version,marks=[],checks=[],locks=[],writes=[],rebuild=[],damage=[],cycles=[],release=[],retry=[])
+    parts={'scan':0,'single':1,'signed':16,'credits':16,'keys':1,'slots':1}[mode]
+    signed=mode=='signed'
+    flexible=mode in ('signed','credits')
+    layout=config[mode if flexible else engine]
     compact=mode in ('keys','slots')
     if parts:
         tx(layout['ddl'])
@@ -389,6 +390,62 @@ def sample(work,url,conn,mode):
                         p.wait(timeout=5)
             cycle(1,2)
             cycle(2,1)
+            def held(statement,end,attempt):
+                args=['psql','--dbname='+pg.url,'-XAtq','-v','ON_ERROR_STOP=1']
+                with sp.Popen(args,env=pg.env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE) as proc:
+                    try:
+                        proc.stdin.write(("SET idle_in_transaction_session_timeout='20s'; SET statement_timeout='8s'; BEGIN;"+
+                                          statement+"; SELECT 'held';\n").encode())
+                        proc.stdin.flush()
+                        assert select.select([proc.stdout],[],10)[0] and proc.stdout.readline()==b'held\n'
+                        code,text=pg.query(script="SET lock_timeout='500ms'; SET statement_timeout='4s'; BEGIN;\n"+
+                                           attempt+"; COMMIT; SELECT 'committed';\n",timeout=7)
+                        if code:
+                            assert '55P03: Notification credits are busy' in text,text[-400:]
+                            outcome='busy'
+                        else:
+                            assert text.strip()=='committed'
+                            outcome='committed'
+                        o,e=proc.communicate((end+"; SELECT 'closed';\n").encode(),timeout=6)
+                        assert proc.returncode==0 and o.strip()==b'closed',e[-400:]
+                    finally:
+                        if proc.poll() is None:proc.kill()
+                        proc.wait(timeout=5)
+                assert run(verify)=='0'
+                return outcome
+            balance="SELECT sum(pending),min(pending),max(pending) FROM "+charges
+            for end in ('COMMIT','ROLLBACK'):
+                assert run(balance)=='0|0|0'
+                tx([event('source-a',1),event('source-b',17)])
+                assert run(balance)=='2|0|2'
+                finish="UPDATE notification_fanout SET state='done' WHERE occurrence='source-"
+                outcome=held(finish+"a'",end,finish+"b'")
+                assert outcome==('committed' if signed else 'busy')
+                observed=run(balance)
+                only=int(end=='ROLLBACK')
+                assert run(counts)==f'{only+int(not signed)}|{only}'
+                assert observed==(f'{only}|-1|{1+only}' if signed else f'{1+only}|0|{1+only}')
+                values['release'].append([end,outcome,observed])
+                tx(["DELETE FROM notification_fanout"])
+                assert run(verify)=='0'
+                if end=='COMMIT':
+                    tx([queries['REBUILD_NOTIFICATION_BUDGET']])
+            # The signed fixture now has offsetting balances after rollback and cleanup.
+            # Refill it in this condition; no rebuild before taking the final slot.
+            assert run(balance)==('0|-1|1' if signed else '0|0|0')
+            for start in range(1,10000,500):tx([populate(start,min(start+499,9999),'(1+i%64)','last')])
+            assert run(verify)=='0' and run(balance)=='9999|624|625'
+            for end in ('ROLLBACK','COMMIT'):
+                outcome=held(event('final-holder',2),end,event('final-rival',3))
+                assert outcome=='busy'
+                tx([event('final-rival',3)],refuse=end=='COMMIT')
+                assert run(balance)=='10000|625|625' and run(verify)=='0'
+                key='final-holder' if end=='COMMIT' else 'final-rival'
+                assert run("SELECT occurrence FROM notification_fanout WHERE occurrence IN ('final-holder','final-rival')")==key
+                values['retry'].append([end,outcome,key])
+                tx(["DELETE FROM notification_fanout WHERE occurrence='"+key+"'"])
+            tx(['DELETE FROM notification_fanout'])
+            assert run(verify)=='0'
     if parts:
         for start in range(1,10001,500):tx([populate(start,start+499,'(1+i%64)','copy')])
         rebuild_case('full',10000)
@@ -405,7 +462,7 @@ def main():
     args=bench.parse_args()
     pg=os.environ.get("GITSERV_TEST_DATABASE_URL")
     assert bool(pg)==postgres and args.binary and not args.url
-    modes=['split','credits'] if postgres else ['scan','slots']
+    modes=['credits','signed'] if postgres else ['scan','slots']
     for mode in (reversed(modes) if reverse else modes):
         print('start',mode)
         with tempfile.TemporaryDirectory() as temp, bench.disposable_database(pg) as url:
