@@ -397,7 +397,7 @@ def sample(work,url,conn,mode):
                         proc.stdin.write(("SET idle_in_transaction_session_timeout='20s'; SET statement_timeout='8s'; BEGIN;"+
                                           statement+"; SELECT 'held';\n").encode())
                         proc.stdin.flush()
-                        assert select.select([proc.stdout],[],10)[0] and proc.stdout.readline()==b'held\n'
+                        assert select.select([proc.stdout],[],[],10)[0] and proc.stdout.readline()==b'held\n'
                         code,text=pg.query(script="SET lock_timeout='500ms'; SET statement_timeout='4s'; BEGIN;\n"+
                                            attempt+"; COMMIT; SELECT 'committed';\n",timeout=7)
                         if code:
