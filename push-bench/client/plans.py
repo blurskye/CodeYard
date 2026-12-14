@@ -43,6 +43,11 @@ def fixtures():
                     yield f"""INSERT INTO {tbl}(repo_id,user_id{cols})
                      SELECT r.id,u.id{expression} FROM repositories r JOIN users a ON a.username='bench-user-2'
                      JOIN users u ON u.id BETWEEN a.id+1 AND a.id+{n} WHERE r.name='{owner}-{n}'"""
+    # A small number of counted watches can coexist with a large ignored roster.
+    yield """INSERT INTO watches(repo_id,user_id,level)
+        SELECT r.id,u.id,'ignoring' FROM repositories r JOIN users a ON a.username='bench-user-2'
+        JOIN users u ON u.id BETWEEN a.id+2049 AND a.id+4096
+        WHERE r.name IN ('dense-1','few-1','dense-32','few-32')"""
     for owner in owners:
         bound=6 if owner=='few' else 4096
         pair=f"""FROM users a JOIN users b ON b.username='bench-user-2'
@@ -99,6 +104,15 @@ def probe(work, url, conn):
     pairs=run("SELECT count(*) FROM social_pairs")
     result['pairs']=int(pairs) if postgres else pairs[0][0]
     assert result['pairs']==2051+4096*8-36
+    n=run("SELECT count(*) FROM watches WHERE level='ignoring'")
+    result['ignored']=int(n) if postgres else n[0][0]
+    assert result['ignored']==8192+2*sum(size//7 for size in sizes)
+    if postgres:
+        columns='owner_kind,owner_id,user_id,invalid_through,active'
+        x="SELECT "+columns+" FROM checked_denials"
+        y="SELECT "+columns+" FROM scope_denials"
+        diff=run(f"SELECT COUNT(*) FROM (({x} EXCEPT ALL {y}) UNION ALL ({y} EXCEPT ALL {x})) AS delta")
+        assert diff=='0'
     result['rows']=2060
     rows=run("SELECT count(*) FROM repositories")
     assert (int(rows) if postgres else rows[0][0])==result['rows']
@@ -134,7 +148,7 @@ def probe(work, url, conn):
                     assert sum(counters)==12
                     plans=[]
                     for path in paths:
-                        assert 10<path.stat().st_size<2**21
+                        assert 10<path.stat().st_size<2**22
                         plans.append(json.loads(path.read_bytes())[0])
                         path.unlink()
                     plan=plans[-1]["Plan"]
