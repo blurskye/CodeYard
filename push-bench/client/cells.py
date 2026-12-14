@@ -153,40 +153,6 @@ class Account:
         return env
 
 
-PENDING_PUSH = "state IN ('prepared','ready','staged','profiles')"
-
-
-def queue_query(age_ms):
-    return (
-        f"SELECT count(*) FILTER (WHERE {PENDING_PUSH}), COALESCE({age_ms},0), "
-        f"count(*) FILTER (WHERE state='dead') FROM post_receive_pushes "
-        f"WHERE {PENDING_PUSH} OR state='dead'"
-    )
-
-
-OLDEST_PENDING = f"(min(created_at) FILTER (WHERE {PENDING_PUSH}))"
-POSTGRES_QUEUE = queue_query(f"(EXTRACT(EPOCH FROM clock_timestamp()-{OLDEST_PENDING})*1000)::bigint")
-SQLITE_QUEUE = queue_query(f"CAST((julianday('now')-julianday({OLDEST_PENDING}))*86400000 AS INTEGER)")
-
-
-def queue_sample(query):
-    """Use integral milliseconds on both engines and retry short-lived sampler failures."""
-    failure = None
-    for attempt in range(3):
-        try:
-            code, output = query()
-        except subprocess.TimeoutExpired:
-            code, output = None, ""
-        match = re.fullmatch(r"(\d+)\|(-?\d+)\|(\d+)", output.strip()) if code == 0 else None
-        if match:
-            return int(match[1]), max(0, int(match[2])) / 1000, int(match[3])
-        failure = ("timeout" if code is None else f"exit {code}" if code
-                   else "invalid result")
-        if attempt < 2:
-            time.sleep(0.25 * (attempt + 1))
-    raise BenchError(f"could not sample push queue: {failure} after 3 attempts")
-
-
 def process_stats(root):
     """Root + current descendants: own and waited-child CPU ticks, resident pages."""
     todo = [root]
@@ -247,6 +213,9 @@ class Fixture:
         (self.source / "payload").write_text("seed\n")
         require(git("-C", self.source, "add", "payload"), "stage seed")
         require(git("-C", self.source, "commit", "-qm", "Seed"), "commit seed")
+        code, seed = command(["git", "-C", self.source, "rev-parse", "HEAD"], env=GIT_ENV)
+        assert code == 0 and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", seed.strip())
+        self.seed = seed.strip()
         self.read_repo = self.create("read", self.accounts[0])
         # Keep the read fixture at two commits regardless of the number of pushes.
         read_source = work / "read-tip"
@@ -449,46 +418,86 @@ def totals(homes):
             sum(v[2] for v in homes))
 
 
-def queue_sample4(query):
-    """Four-column queue sample with bounded retries; the age is milliseconds."""
-    failure = None
+# A single snapshot per home: the four coarse counters and lane totals refer
+# to the same rows. No names, refs, job IDs, arbitrary error text or SQL payload.
+# Only classify the local ready lane. Settlement uses a different candidate scan.
+LANE_SQL = """
+WITH work AS MATERIALIZED (
+    SELECT repo_id, sequence, state, created_at, attempts,
+           substr(id,1,13)='search-index:' AS search,
+           state='dead' AND accepted IS NULL AS unresolved,
+           coalesce(lease_until>statement_timestamp(),false) AS leased,
+           next_attempt_at>statement_timestamp() AS delayed
+    FROM post_receive_pushes
+    WHERE state IN ('prepared','ready','staged','profiles','dead')
+    LIMIT 2049
+), ranked AS (
+    SELECT *, min(sequence) FILTER (WHERE NOT search AND
+      (state IN ('staged','ready') OR unresolved)) OVER (PARTITION BY repo_id) AS first_seq
+    FROM work
+), lanes AS (
+    SELECT *, state='ready' AND NOT search AS ordinary,
+           state='ready' AND search AS indexing, sequence=first_seq AS first_in_repo
+    FROM ranked
+)
+SELECT count(*) FILTER (WHERE state<>'dead'),
+       coalesce((extract(epoch FROM statement_timestamp() -
+         min(created_at) FILTER (WHERE state<>'dead')) * 1000)::bigint,0),
+       count(*) FILTER (WHERE state='dead'),
+       (SELECT count(*) FROM repository_writes WHERE finished=0),
+       (SELECT coalesce(max(pending),0) FROM post_receive_repo_capacity),
+       (SELECT pending FROM post_receive_push_usage),
+       (SELECT search_pending FROM post_receive_capacity WHERE id=1),
+       count(*) FILTER (WHERE state='prepared'),
+       count(*) FILTER (WHERE state='staged'),
+       count(*) FILTER (WHERE state='profiles'),
+       count(*) FILTER (WHERE indexing),
+       count(*) FILTER (WHERE indexing AND delayed),
+       count(*) FILTER (WHERE indexing AND leased),
+       count(*) FILTER (WHERE ordinary),
+       count(*) FILTER (WHERE ordinary AND NOT first_in_repo),
+       count(*) FILTER (WHERE ordinary AND first_in_repo AND leased),
+       count(*) FILTER (WHERE ordinary AND first_in_repo AND NOT leased AND delayed),
+       count(*) FILTER (WHERE ordinary AND first_in_repo AND NOT leased AND NOT delayed),
+       coalesce(max(attempts) FILTER (WHERE ordinary),0),
+       coalesce(max(attempts) FILTER (WHERE indexing),0),
+       coalesce(max(attempts) FILTER (WHERE state='profiles'),0),
+       count(*) FILTER (WHERE state='profiles' AND delayed),
+       count(*) FILTER (WHERE state='profiles' AND leased)
+FROM lanes
+"""
+
+
+def lane_sample(pg):
     for attempt in range(3):
         try:
-            code, output = query()
+            code, line = pg.query("SET statement_timeout='5s'", LANE_SQL, timeout=8)
         except subprocess.TimeoutExpired:
-            code, output = None, ""
-        match = (re.fullmatch(r"(\d+)\|(-?\d+)\|(\d+)\|(\d+)", output.strip())
-                 if code == 0 else None)
-        if match:
-            ready, age, dead, intents = map(int, match.groups())
-            return ready, max(0, age) / 1000, dead, intents
-        failure = ("timeout" if code is None else f"exit {code}" if code
-                   else "invalid result")
+            code, line = None, ""
+        if code == 0 and re.fullmatch(r"\d+\|-?\d+(?:\|\d+){21}", line.strip()):
+            data = list(map(int, line.strip().split("|")))
+            if data[0] + data[2] > 2048:
+                raise BenchError("queue diagnostic limit")
+            data[1] = max(0, data[1]) / 1000
+            return data[:4], data[4:]
         if attempt < 2:
             time.sleep(0.25 * (attempt + 1))
-    raise BenchError(f"could not sample push queue: {failure} after 3 attempts")
+    raise BenchError("queue diagnostic unavailable")
 
 
 class BothQueues:
     def __init__(self, db):
         self.db = db
         self.series = []
+        self.lanes = []
 
     def pending(self):
         assert len(self.series) < MAX_QUEUE_SAMPLES
-        pair = []
-        for name in HOMES:
-            sql = POSTGRES_QUEUE.replace(
-                " FROM post_receive_pushes",
-                ",(SELECT count(*) FROM repository_writes WHERE finished=0) FROM post_receive_pushes")
-
-            def query(name=name, sql=sql):
-                return self.db[name].query("SET statement_timeout='5s'", sql, timeout=8)
-
-            ready, age, dead, intents = queue_sample4(query)
-            pair.append([ready, age, dead, intents])
+        pair, details = zip(*(lane_sample(self.db[k]) for k in HOMES), strict=True)
         self.series.append([time.monotonic(), pair])
+        self.lanes.append(details)
         return totals(pair)
+
 
 
 class Writers:
@@ -516,7 +525,14 @@ def placement(db, homes):
     quoted = ",".join("'" + name + "'" for name in all_names)
     for name, home in zip(HOMES, homes, strict=True):
         sql = f"""SELECT u.username||'/'||r.name FROM repositories r JOIN users u ON r.owner_user_id=u.id
-              WHERE NOT r.is_stub AND r.is_private AND r.name IN ({quoted}) ORDER BY 1 LIMIT 16"""
+              WHERE NOT r.is_stub AND r.is_private AND r.name IN ({quoted})
+                AND NOT u.is_stub AND NOT u.is_admin AND NOT u.is_banned
+                AND r.default_branch='main' AND NOT r.is_archived
+                AND r.storage_node_id IS NULL AND r.partition_id IS NULL
+                AND (SELECT search_index AND NOT cluster_enabled FROM node_configuration WHERE id=1)
+                AND NOT EXISTS (SELECT 1 FROM branch_protection_rules b WHERE b.repo_id=r.id)
+                AND NOT EXISTS (SELECT 1 FROM repository_rulesets s WHERE s.owner_repo_id=r.id)
+              ORDER BY 1 LIMIT 16"""
         code, rows = db[name].query("SET statement_timeout='5s'", sql, timeout=8)
         assert code == 0 and rows.splitlines() == sorted(home.repos)
         actual.append(rows.splitlines())
@@ -610,6 +626,21 @@ def stage_counts(path, start, end):
                         if not rest or rest.endswith(b"\n"):
                             break
                 continue
+            if b"replay failed" in line or b"post-receive completion" in line:
+                clean = re.sub(rb"\x1b\[[0-9;]*m", b"", line)
+                warning = re.search(
+                    rb"\bWARN\s+codeyard_git_storage::repositories::post_receive::worker: "
+                    rb"(search snapshot replay failed|post-receive replay failed|"
+                    rb"post-receive completion lost its lease|post-receive completion will be replayed)\b",
+                    clean)
+                if warning:
+                    if warning[1] == b"search snapshot replay failed":
+                        counts["warn_search_stale" if b"Search snapshot superseded" in clean
+                               else "warn_search_other"] += 1
+                    elif warning[1] == b"post-receive replay failed":
+                        counts["warn_replay_other"] += 1
+                    else:
+                        counts["warn_completion"] += 1
             if b"push_outcome" not in line:
                 continue
             line = re.sub(rb"\x1b\[[0-9;]*m", b"", line)
@@ -626,6 +657,46 @@ def stage_counts(path, start, end):
                  reset=reset))
 
 
+def exact_history(name, accepted, seed, timeout):
+    # Compare every parent, including the root. Stay under command()'s 64 KiB tail.
+    expected = [seed, *(oid for oid, _ in accepted)]
+    tip = "FETCH_HEAD"
+    while expected:
+        n = min(256, len(expected))
+        code, out = command(["git", "-C", name, "rev-list", "--parents",
+                             f"--max-count={n}", tip], env=GIT_ENV, timeout=timeout)
+        lines = out.splitlines()
+        if code != 0 or len(lines) != n:
+            return False
+        for line in lines:
+            oid = expected.pop()
+            if line.split() != [oid, *expected[-1:]]:
+                return False
+        if expected:
+            tip = expected[-1]
+    return True
+
+
+def check_heads(fixture, transport, tips):
+    # Compare the complete advertised heads, including idle branches and main.
+    for home in fixture.homes:
+        env = home.env(home.accounts[0], transport)
+        for repo in home.repos:
+            remote = home.remote(repo, transport)
+            expected = {"refs/heads/main": home.seed}
+            if home.args.topology == "branches":
+                expected.update({f"refs/heads/client-{i}": home.seed
+                                 for i in range(max(home.args.clients))})
+            for ref in expected:
+                expected[ref] = tips.get((remote, ref), home.seed)
+            code, out = command(["git", "ls-remote", "--heads", remote],
+                                env=env, timeout=fixture.args.timeout, combine_stderr=False)
+            if code != 0 or sorted(out.splitlines()) != sorted(
+                    f"{oid}\t{ref}" for ref, oid in expected.items()):
+                return False
+    return True
+
+
 def workload(fixture, operation, transport, count, pid, folder, io=None):
     args = fixture.args
     assert operation == "push" and args.verify_push and args.drain_queue
@@ -635,6 +706,16 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
     clients = [(index, client) for index, (client, _) in enumerate(prepared)
                if client is not None]
     prepare_errors = Counter(error for _, error in prepared if error is not None)
+    assert len({(state[1], state[2]) for _, state in clients}) == len(clients)
+    for i, (path, remote, ref, _) in clients:
+        home = fixture.homes[fixture.plan[i]]
+        local = fixture.local_indices[i]
+        shared = args.topology == "branches"
+        assert remote == home.remote(home.repos[0 if shared else local], transport)
+        assert ref == (f"refs/heads/client-{local}" if shared else "refs/heads/main")
+        code, head = command(["git", "-C", path, "rev-parse", "HEAD"], env=GIT_ENV)
+        assert code == 0 and head.strip() == home.seed
+    assert check_heads(fixture, transport, {})
     row_id = secrets.token_hex(8)
     started = deadline = 0
     tick_hz, page_size = os.sysconf("SC_CLK_TCK"), os.sysconf("SC_PAGE_SIZE")
@@ -666,7 +747,7 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
         path, remote, ref, env = state
         values, errors, drained, accepted, candidates = [], Counter(), Counter(), [], []
         all_ms = []
-        attempts = 0
+        attempts = recovery_attempts = 0
         assert sorted(os.sched_getaffinity(0)) == cpu_mask("CY_CLIENT")
         barrier.wait()
         for serial in itertools.count():
@@ -705,6 +786,7 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
                 # so the final independent fetch decides what the server committed.
                 candidates.append((candidate, in_window, status))
             if status != "ok" and time.monotonic() < deadline:
+                recovery_attempts += 1
                 repair = git("-C", path, "fetch", "-q", "--no-tags", remote, ref,
                              env=env, timeout=args.timeout)
                 if repair == "ok":
@@ -713,7 +795,7 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
                 if repair != "ok":
                     errors[f"recovery: {repair}"] += 1
                     break
-        return values, errors, drained, accepted, candidates, attempts, all_ms
+        return values, errors, drained, accepted, candidates, attempts, all_ms, recovery_attempts
 
     sampler = threading.Thread(target=sample) if pid else None
     load = os.getloadavg()
@@ -792,8 +874,9 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
     verified = verified_late = missing = unverified_late = 0
     recovered = recovered_late = unknown = unknown_late = 0
     by_writer = []
+    tips = {}
     for (index, state), (durations, one_errors, one_drained, accepted,
-                         candidates, attempts, all_ms) in zip(clients, results, strict=True):
+                         candidates, attempts, all_ms, recovery_attempts) in zip(clients, results, strict=True):
         proof = dict(index=index, home=fixture.plan[index], acks=len(durations),
                      late=one_drained.get("ok", 0), attempts=attempts,
                      failed_candidates=len(candidates),
@@ -802,6 +885,12 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
                      verified=0, verified_late=0, unverified=0, unverified_late=0,
                      recovered=0, recovered_late=0, unknown=0, unknown_late=0,
                      exact_tip=False, ms=latency(list(durations)), all_ms=latency(list(all_ms)))
+        proof.update(ref=state[2], exact_history=False, recovery_attempts=recovery_attempts,
+                     recovery_failed=any(k.startswith("recovery: ") for k in one_errors),
+                     late_failed=sum(n for k, n in one_drained.items() if k != "ok"),
+                     retired=any(k.startswith(("prepare commit: ", "recovery: ")) for k in one_errors))
+        if accepted:
+            tips[state[1], state[2]] = accepted[-1][0]
         by_writer.append(proof)
         errors.update(one_errors)
         drained.update(one_drained)
@@ -828,10 +917,12 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
                             unknown_late += 1
                             proof["unknown_late"] += 1
                     continue
-                if accepted:
-                    code, actual = command(["git", "-C", name, "rev-parse", "FETCH_HEAD"],
-                                           env=GIT_ENV, timeout=args.timeout)
-                    proof["exact_tip"] = code == 0 and actual.strip() == accepted[-1][0]
+                # A writer with only failures should still advertise the original seed.
+                seed = fixture.homes[fixture.plan[index]].seed
+                code, actual = command(["git", "-C", name, "rev-parse", "FETCH_HEAD"],
+                                       env=GIT_ENV, timeout=args.timeout)
+                proof["exact_tip"] = code == 0 and actual.strip() == (accepted[-1][0] if accepted else seed)
+                proof["exact_history"] = exact_history(name, accepted, seed, args.timeout)
                 for oid, in_window in accepted:
                     if git("-C", name, "merge-base", "--is-ancestor", oid, "FETCH_HEAD",
                            timeout=args.timeout) != "ok":
@@ -883,8 +974,8 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
     for proof in by_writer:
         expected_events[proof["home"]] += proof["acks"] + proof["late"]
     event_counts, event_meta = [], []
-    event_deadline = time.monotonic() + args.timeout
-    waited = 0.0
+    scanning = time.monotonic()
+    event_deadline = scanning + args.timeout
     while True:
         event_counts, event_meta = [], []
         began = time.monotonic()
@@ -892,10 +983,9 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
                                          expected_events, strict=True):
             counts, meta = stage_counts(path, start, path.stat().st_size)
             meta["short"] = counts.get("published_report", 0) < expected
-            meta["waited"] = waited
+            meta["waited"] = began - scanning
             event_counts.append(counts)
             event_meta.append(meta)
-        waited += time.monotonic() - began
         if not any(meta["short"] for meta in event_meta) or time.monotonic() >= event_deadline:
             break
         time.sleep(0.1)
@@ -950,7 +1040,8 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
                verified_per_second=verified / args.seconds,
                recovered=recovered, recovered_late=recovered_late,
                unknown=unknown, unknown_late=unknown_late)
-    row.update(events=event_counts, event_meta=event_meta, by_writer=by_writer,
+    row.update(heads_match=check_heads(fixture, transport, tips),
+               events=event_counts, event_meta=event_meta, by_writer=by_writer,
                retired=sum(amount for key, amount in errors.items()
                            if key.startswith(("recovery: ", "prepare commit: "))))
     row.update(samples=samples, hz=tick_hz, servers=cpu_mask("CY_SERVER"),
@@ -1006,17 +1097,20 @@ def serve(tmp, output):
                 dep.diagnose(name)
             raise
         stage = "router"
+        # Only zero accepts registrations at the end of Deployment.prepare().
+        dep.account("carol")
         dep.register(0, opened=False)
         dep.register(1)
         dep.account("bob")
         assert json.loads((dep.root / "bob.json").read_text())["session_id"].startswith("1.")
         dep.register(0)
+        dep.ssh_key("carol")
         dep.ssh_key("bob")
         ready(dep)
         stage = "accounts"
         os.sched_setaffinity(0, cpu_mask("CY_CLIENT"))
         accounts = [Account(who, token, dep.root / (who + "-key"), True)
-                    for who, token in [("alice", dep.existing_token), ("bob", dep.token("bob"))]]
+                    for who, token in [("carol", dep.token("carol")), ("bob", dep.token("bob"))]]
         assert accounts[1].token.startswith("cy_pat_1_")
         for actor in accounts:
             assert actor.rest(dep.base, "GET", "/user")[1]["login"] == actor.name
@@ -1066,7 +1160,7 @@ def serve(tmp, output):
                 assert owners == placement(db, homes)
                 ready(dep)
                 row.update(owners=owners, layout=layout, plan=list(plan),
-                           roles=list(ROLES), queue_observations=io.series, wire=wire)
+                           roles=list(ROLES), lanes=io.lanes, queue_observations=io.series, wire=wire)
                 with (output / (stage + ".json")).open("x") as dest:
                     json.dump(row, dest, sort_keys=True, allow_nan=False)
                 homes_ok = [sum(w["verified"] for w in row["by_writer"] if w["home"] == k)
@@ -1076,7 +1170,12 @@ def serve(tmp, output):
                          and not any(v for k, v in row["drain"].items() if k != "ok")
                          and row["attempts"] == row["verified"] + row["verified_late"]
                          and not row["queue_pending_after_drain"] and not row["queue_dead_after"]
-                         and all(w["exact_tip"] and w["verified"] for w in row["by_writer"])
+                         and row["heads_match"]
+                         and all(w["exact_tip"] and w["exact_history"] and w["verified"]
+                                 for w in row["by_writer"])
+                         and all(not m["unknown"] and e.get("published_report", 0) ==
+                                 sum(w["acks"] + w["late"] for w in row["by_writer"] if w["home"] == k)
+                                 for k, (m, e) in enumerate(zip(row["event_meta"], row["events"], strict=True)))
                          and all(not (m["truncated"] or m["short"] or m["reset"] or m["long_lines"])
                                  for m in row["event_meta"]))
                 if not clean:
@@ -1086,7 +1185,9 @@ def serve(tmp, output):
                       f"by_home={homes_ok[0]/60:.3f},{homes_ok[1]/60:.3f} "
                       f"batch/s={(row['verified']+row['verified_late'])/elapsed:.3f} "
                       f"pending={row['queue_pending']} drain={row['queue_drain_seconds']:.3f} "
-                      f"p95_ms={row['all_ms'][1]} errors={sum(row['errors'].values())}", flush=True)
+                      f"p95_ms={row['all_ms'][1]} failed_pushes={row['attempts']-row['acks']} "
+                      f"late_failures={sum(w['late_failed'] for w in row['by_writer'])} "
+                      f"retired={row['retired']} errors={row['errors']} drain_counts={row['drain']}", flush=True)
         stage = "cleanup"
     assert owned_postgres(Postgres(maintenance), maintenance)[1:] == (pgid, identity)
     if failed:
