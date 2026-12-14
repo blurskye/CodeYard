@@ -1,7 +1,8 @@
-"""Disposable full-schema Codeyard notification capacity and sealing diagnostic."""
+"""Disposable full-schema Codeyard notification admission and concurrent writers diagnostic."""
 from contextlib import closing
 from pathlib import Path
-import hashlib
+import subprocess as sp
+import select
 import json
 import os
 import re
@@ -24,7 +25,7 @@ config = json.loads(Path(__file__).with_name("page-sql.json").read_bytes())
 result = dict(engine=engine, order=order, revision=os.environ["GITHUB_SHA"],
               run=int(os.environ["GITHUB_RUN_ID"]), attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]),
               samples=[])
-def sample(work,url,conn,scope,mode):
+def sample(work,url,conn,mode):
     pg=bench.Postgres(url) if postgres else None
     def run(sql):
         if postgres:
@@ -67,14 +68,66 @@ def sample(work,url,conn,scope,mode):
       SELECT u.id,'fixture-'||i,'/fixture-'||i||'.git' FROM n JOIN users u ON u.username='bench0'""",
         "INSERT INTO post_receive_repo_capacity(repo_id,pending) SELECT id,0 FROM repositories"])
     assert run("SELECT count(*),min(id),max(id) FROM repositories")=="64|1|64"
-    cap=256 if scope=='repo' else 10000
-    target='1' if scope=='repo' else '(2+i%63)'
-    held=mode=='early'
-    values=dict(scope=scope,mode=mode,version=version,capacity=cap,marks=[],checks=[])
+    values=dict(mode=mode,version=version,marks=[],checks=[],locks=[],writes=[])
+    parts={'scan':0,'single':1,'split':16}[mode]
+    if parts:
+        tx(config[engine][mode])
+    tx(["INSERT INTO organizations(name) VALUES('fixture-org')"])
+    assert run("SELECT id FROM organizations WHERE name='fixture-org'")=="1"
     counts="SELECT count(*),coalesce(sum(CASE WHEN repo_id=1 THEN 1 ELSE 0 END),0) FROM notification_fanout WHERE state='pending'"
-    probe="""INSERT INTO notification_fanout(occurrence,repo_id,subject_kind,subject_id,ready_at)
-         VALUES('probe',1,'repository',1,0)"""
-    def measure(n):
+    def check(phase,n):
+        actual=run(counts)
+        assert int(actual.split('|')[0])==n,(phase,n,actual)
+        ledger=''
+        if parts:
+            ledger=run(f"""WITH occupied AS (SELECT coalesce(repo_id,org_id)%{parts} AS slot,count(*) AS cnt
+                 FROM notification_fanout WHERE state='pending' GROUP BY coalesce(repo_id,org_id)%{parts})
+                 SELECT count(*),sum(b.pending),sum(b.budget),sum(abs(b.pending-coalesce(o.cnt,0)))
+                 FROM notification_budget b LEFT JOIN occupied o ON b.id=o.slot""")
+            assert ledger==f'{parts}|{n}|10000|0',(phase,ledger)
+        values['checks'].append([phase,actual,ledger])
+    def event(key,repo=1,org=False):
+        col='org_id' if org else 'repo_id'
+        return f"""INSERT INTO notification_fanout(occurrence,{col},subject_kind,subject_id,ready_at)
+                    VALUES('{key}',{repo},'repository',{repo},0)"""
+    def competition(phase,occupied):
+        if not postgres:
+            with closing(sqlite3.connect(work/'state'/'gitserv.db',timeout=0.1)) as rival:
+                conn.execute('BEGIN IMMEDIATE')
+                try:
+                    conn.execute(event('hold'))
+                    try:rival.execute('BEGIN IMMEDIATE')
+                    except sqlite3.OperationalError as ex:assert ex.sqlite_errorcode==5
+                    else:raise AssertionError('second SQLite writer')
+                finally:conn.rollback()
+            values['locks'].append([phase,'busy'])
+        else:
+            args=['psql','--dbname='+pg.url,'-XAtq','-v','ON_ERROR_STOP=1']
+            with sp.Popen(args,env=pg.env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.DEVNULL) as proc:
+                try:
+                    proc.stdin.write(("SET idle_in_transaction_session_timeout='25s'; SET statement_timeout='12s'; BEGIN;"+
+                                      event('hold')+"; SELECT 'held';\n").encode())
+                    proc.stdin.flush()
+                    assert select.select([proc.stdout],[],[],15)[0] and proc.stdout.readline()==b'held\n'
+                    for other in (2,17):
+                        code,text=pg.query(script="SET lock_timeout='400ms'; SET statement_timeout='3s'; BEGIN;\n"+
+                                           event('rival',other)+"; SELECT 'ok'; ROLLBACK;\n",timeout=5)
+                        if code:
+                            assert '55P03:' in text,text[-400:]
+                            label='blocked'
+                        else:
+                            assert text.strip()=='ok'
+                            label='entered'
+                        values['locks'].append([phase,other,label])
+                    tail,_=proc.communicate(b"SELECT count(*) FROM notification_fanout WHERE occurrence='hold'; ROLLBACK;\n",timeout=6)
+                    assert proc.returncode==0 and tail.strip()==b'1'
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=4)
+        check('concurrent-'+phase,occupied)
+    probe=event('probe')
+    def measure(scope,n):
         assert run(counts)==f"{n}|{n if scope=='repo' else 0}"
         times=[]
         if postgres:
@@ -96,7 +149,7 @@ def sample(work,url,conn,scope,mode):
                 assert trigger['Calls']==1
                 times.append([plan['Planning Time'],plan['Execution Time'],trigger['Time'],plan['Plan']['Shared Hit Blocks'],plan['Plan']['Shared Read Blocks']])
             assert not text[offset:].strip()
-            values['marks'].append([n,times,int(locks),plan])
+            values['marks'].append([scope,n,times,int(locks),plan])
         else:
             def once():
                 conn.execute("BEGIN IMMEDIATE")
@@ -115,97 +168,100 @@ def sample(work,url,conn,scope,mode):
             once()
             conn.set_progress_handler(None,0)
             times=[once() for _ in range(20)]
-            values['marks'].append([n,times,calls,[]])
+            values['marks'].append([scope,n,times,calls,[]])
         assert run(counts)==f"{n}|{n if scope=='repo' else 0}"
+    def populate(a,b,repo,key='fill',org=False):
+        col='org_id' if org else 'repo_id'
+        return f"""WITH RECURSIVE seq(i) AS (SELECT {a} UNION ALL SELECT i+1 FROM seq WHERE i<{b})
+                 INSERT INTO notification_fanout(occurrence,{col},subject_kind,subject_id,ready_at)
+                 SELECT '{key}:'||i,{repo},'repository',{repo},0 FROM seq ORDER BY i"""
+    def data_writes(phase,cmds):
+        if postgres:
+            wal=run("SELECT pg_current_wal_insert_lsn() AS start \\gset\n"+
+                    '\n'.join('BEGIN;'+cmd+'; COMMIT;' for cmd in cmds)+
+                    "\nSELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(),:'start')")
+            amount=int(wal)
+        else:
+            assert run('PRAGMA wal_checkpoint(TRUNCATE)')=='0|0|0'
+            for cmd in cmds:tx([cmd])
+            amount=(work/'state'/'gitserv.db-wal').stat().st_size-32
+            assert amount%4120==0
+        assert amount>0
+        values['writes'].append([phase,len(cmds),amount])
+    check('clean',0)
+    competition('empty',0)
+    data_writes('add',[event(f'one:{i}',i) for i in range(1,65)])
+    check('individual',64)
+    data_writes('finish',[f"UPDATE notification_fanout SET state='done' WHERE occurrence='one:{i}'" for i in range(1,65)])
+    check('completed',0)
+    tx(["DELETE FROM notification_fanout"])
+    tx(['ANALYZE notification_fanout'])
+    measure('global',0)
+    tx([populate(1,255,'1','repo')])
+    measure('repo',255)
+    tx([event('last'),event('overflow')],refuse=True)
+    check('multi-rollback',255)
+    tx([event('last')])
+    tx([event('last')+' ON CONFLICT(occurrence) DO NOTHING'])
+    tx([event('overflow')],refuse=True)
+    check('repo-full',256)
+    tx([populate(1,256,'1','org',True)])
+    tx([event('org-overflow',org=True)],refuse=True)
+    check('org-full',512)
+    tx(["DELETE FROM organizations WHERE id=1"])
+    check('org-cascade',256)
+    tx(["UPDATE notification_fanout SET state='dead',error_code='fixture' WHERE occurrence='last'",event('reused')])
+    check('dead-reuse',256)
+    if parts:
+        tx(["UPDATE notification_fanout SET state='pending',error_code=NULL WHERE occurrence='last'"],refuse=True)
+        check('requeue-refused',256)
+        tx(["UPDATE notification_fanout SET state='cancelled' WHERE occurrence='reused'",
+            "UPDATE notification_fanout SET state='pending',error_code=NULL WHERE occurrence='last'"])
+        check('requeue',256)
+    tx(["DELETE FROM notification_fanout"])
+    check('cleared',0)
     at=0
-    for n in (0,cap//2,cap-1):
+    for n in (5000,9999):
         while at<n:
             stop=min(at+500,n)
-            tx([f"""WITH RECURSIVE seq(i) AS (SELECT {at+1} UNION ALL SELECT i+1 FROM seq WHERE i<{stop})
-                 INSERT INTO notification_fanout(occurrence,repo_id,subject_kind,subject_id,ready_at)
-                 SELECT 'fill:'||i,{target},'repository',{target},0 FROM seq ORDER BY i"""])
+            tx([populate(at+1,stop,'(2+i%63)')])
             at=stop
         tx(['ANALYZE notification_fanout'])
-        measure(n)
-    job='10000000-0001-4000-8000-000000000001'
-    now="'2026-08-01T10:00:00.000000Z'"
-    old='0'*40
-    tip='a'*40
-    refs=json.dumps([dict(reference='refs/heads/main',old=old,new=tip)],separators=(',',':'))
-    context=json.dumps(dict(version=1,repo_id=1,updates=json.loads(refs),required_objects=[tip]),separators=(',',':'))
-    charge=len(refs)+len(context)
-    stage=["UPDATE repositories SET post_receive_sequence=1,contribution_version=contribution_version+1 WHERE id=1",
-        f"""INSERT INTO post_receive_pushes(id,repo_id,actor_id,quorum,sequence,context,reserved_bytes,accepted_limit,
-            created_at,next_attempt_at,state,native_receive)
-            SELECT '{job}',1,owner_user_id,FALSE,1,'{context}',{charge},{len(refs)},{now},{now},'staged',TRUE FROM repositories WHERE id=1""",
-        "UPDATE post_receive_repo_capacity SET pending=pending+1 WHERE repo_id=1",
-        f"UPDATE post_receive_push_capacity SET pending=pending+1,bytes=bytes+{charge} WHERE id=1"]
-    reserve=f"""INSERT INTO notification_fanout(occurrence,repo_id,subject_kind,subject_id,subject_generation,gate_push_id,event_kind,ready_at)
-          VALUES('dependency_tip:1:1',1,'repository',1,1,'{job}','dependency_tip',9223372036854775807)"""
-    if held:stage.append(reserve)
-    notice=config['notice'].replace('$1',f"'{job}'").replace('$2','1').replace('$3','1')
-    prepare=[f"UPDATE post_receive_pushes SET state='ready',accepted='{refs}',accepted_at={now} WHERE id='{job}' AND state='staged'",
-        f"INSERT INTO repository_ref_tips(repo_id,ref,ref_lifetime,sha,generation) VALUES(1,'refs/heads/main',1,'{tip}',1)",
-        config['project'].replace('$1','1').replace('$2','1').replace('$3',"'main'").replace('$4','FALSE')]
-    if held:
-        action=f"""UPDATE notification_fanout SET ready_at=0 WHERE occurrence='dependency_tip:1:1'
-             AND gate_push_id='{job}' AND repo_id=1 AND subject_generation=1 AND event_kind='dependency_tip'
-             AND state='pending' AND ready_at=9223372036854775807 AND EXISTS(
-             SELECT 1 FROM repository_default_tips d WHERE d.repo_id=1 AND d.push_sequence=1 AND d.sha IS NOT NULL)"""
-    else:action=notice
-    def verify(phase,accepted,pending,notices,other):
-        q=f"""SELECT state,CASE WHEN accepted IS NOT NULL AND accepted_at IS NOT NULL THEN 1 ELSE 0 END,
-           (SELECT count(*) FROM repository_ref_tips WHERE repo_id=1 AND sha='{tip}'),
-           (SELECT count(*) FROM repository_default_tips WHERE repo_id=1 AND sha='{tip}' AND push_sequence=1),
-           (SELECT count(*) FROM notification_fanout WHERE gate_push_id=p.id AND event_kind='dependency_tip'),
-           (SELECT count(*) FROM notification_fanout WHERE gate_push_id=p.id AND ready_at=0),
-           (SELECT count(*) FROM notification_fanout WHERE occurrence='probe'),
-           (SELECT count(*) FROM post_receive_object_pins WHERE repo_id=1 AND sequence=1 AND oid='{tip}'),
-           (SELECT pending FROM post_receive_repo_capacity WHERE repo_id=1),
-           (SELECT sum(pending) FROM post_receive_push_capacity),
-           (SELECT sum(bytes) FROM post_receive_push_capacity)
-            FROM post_receive_pushes p WHERE p.id='{job}'"""
-        row=run(q).split('|')
-        assert row[0]==('ready' if accepted else 'staged')
-        assert list(map(int,row[1:]))==[accepted,accepted,accepted,notices,accepted,other,1,1,1,charge],row
-        count=run(counts)
-        assert count==f"{pending}|{pending if scope=='repo' else notices+(other if phase!='freed' and not accepted else 0)}",count
-        values['checks'].append([phase,row,count])
-    tx(stage)
-    verify('staged',0,cap-1+int(held),int(held),0)
-    tx([probe],refuse=held)
-    verify('competing',0,cap,int(held),int(not held))
-    tx(prepare+[action],refuse=not held)
-    if not held:
-        verify('seal_refused',0,cap,0,1)
-        tx(["UPDATE notification_fanout SET state='done' WHERE occurrence='probe'"])
-        verify('freed',0,cap-1,0,1)
-        tx(prepare+[action])
-    verify('sealed',1,cap,1,int(not held))
-    tx([notice])
-    verify('duplicate',1,cap,1,int(not held))
-    tx([probe.replace("'probe'","'excess'")],refuse=True)
-    verify('excess_refused',1,cap,1,int(not held))
+        measure('global',n)
+        if n==5000:competition('half',5000)
+    tx([event('global-last')])
+    tx([event('global-last')+' ON CONFLICT(occurrence) DO NOTHING'])
+    tx([event('global-extra',2)],refuse=True)
+    check('global-full',10000)
+    if postgres and parts:
+        tx(["SET LOCAL codeyard.move='load'",event('move-extra',2)],refuse=True)
+        check('move-refused',10000)
+    tx(["DELETE FROM notification_fanout WHERE occurrence='global-last'",event('replacement',3)])
+    check('reused-global',10000)
+    tx(["DELETE FROM notification_fanout"])
+    check('terminal',0)
     result['samples'].append(values)
-    print(scope,mode,cap,'complete')
+    print(engine,mode,'complete',values['locks'])
+
+
 def main():
     args=bench.parse_args()
     pg=os.environ.get("GITSERV_TEST_DATABASE_URL")
     assert bool(pg)==postgres and args.binary and not args.url
-    pairs=[(s,m) for s in ('repo','global') for m in ('late','early')]
-    for scope,mode in (reversed(pairs) if reverse else pairs):
-        print('start',scope,mode)
+    modes=['scan','single']+(['split'] if postgres else [])
+    for mode in (reversed(modes) if reverse else modes):
+        print('start',mode)
         with tempfile.TemporaryDirectory() as temp, bench.disposable_database(pg) as url:
             work=Path(temp)
             with bench.serving(args,work,url,work) as (base,_,_):
                 bench.local_account(base,"bench0",True,None)
             if postgres:
-                sample(work,url,None,scope,mode)
+                sample(work,url,None,mode)
             else:
                 path=work/"state"/"gitserv.db"
                 with closing(sqlite3.connect(path.as_uri()+"?mode=rw",uri=True,timeout=5)) as conn:
-                    sample(work,url,conn,scope,mode)
-    (out/"plans.json").write_text(json.dumps(result,sort_keys=True)+"\\n")
+                    sample(work,url,conn,mode)
+    (out/"plans.json").write_text(json.dumps(result,sort_keys=True)+"\n")
 
 
 main()
