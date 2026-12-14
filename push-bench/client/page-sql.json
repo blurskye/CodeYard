@@ -1,40 +1,28 @@
 {
-  "sqlite": {
-    "baseline": [],
-    "lean": [
-      "DROP INDEX post_receive_repository_all"
-    ],
-    "retain": [
-      "DROP INDEX post_receive_repository_all",
-      "DROP TRIGGER post_receive_pins_update",
-      "CREATE TRIGGER post_receive_pins_update AFTER UPDATE OF state,context,repo_id,sequence ON post_receive_pushes\nWHEN substr(NEW.id,1,13)<>'search-index:'\n    AND ((OLD.state IN ('staged','ready','profiles','dead')) <> (NEW.state IN ('staged','ready','profiles','dead'))\n        OR (NEW.state IN ('staged','ready','profiles','dead') AND\n            (OLD.context<>NEW.context OR OLD.repo_id<>NEW.repo_id OR OLD.sequence<>NEW.sequence)))\n    -- Compare the same array used by post_receive_pin_projection. Guard\n    -- invalid JSON and distinguish an array from a string containing one.\n    AND CASE WHEN OLD.state='ready' AND NEW.state='profiles'\n        AND OLD.repo_id=NEW.repo_id AND OLD.sequence=NEW.sequence\n        AND json_valid(OLD.context) AND json_valid(NEW.context)\n    THEN NOT COALESCE(json_type(OLD.context,'$.required_objects')='array'\n        AND json_type(NEW.context,'$.required_objects')='array'\n        AND json_extract(OLD.context,'$.required_objects')=json_extract(NEW.context,'$.required_objects'),FALSE)\n    ELSE TRUE END BEGIN\n    DELETE FROM post_receive_object_pins WHERE repo_id=OLD.repo_id AND sequence=OLD.sequence;\n    INSERT INTO post_receive_object_pins(repo_id,oid,sequence)\n    SELECT DISTINCT repo_id,oid,sequence FROM post_receive_pin_projection\n    WHERE id=NEW.id AND NEW.state IN ('staged','ready','profiles','dead');\nEND;"
-    ]
-  },
   "postgres": {
-    "baseline": [],
-    "lean": [
-      "DROP INDEX post_receive_repository_all"
-    ],
-    "lean70": [
-      "DROP INDEX post_receive_repository_all",
-      "ALTER TABLE post_receive_pushes SET (fillfactor=70)"
-    ],
-    "lean80": [
-      "DROP INDEX post_receive_repository_all",
-      "ALTER TABLE post_receive_pushes SET (fillfactor=80)"
-    ],
-    "lean90": [
-      "DROP INDEX post_receive_repository_all",
-      "ALTER TABLE post_receive_pushes SET (fillfactor=90)"
-    ],
-    "retain": [
-      "DROP INDEX post_receive_repository_all",
-      "CREATE OR REPLACE FUNCTION post_receive_project_pins() RETURNS trigger LANGUAGE plpgsql AS $$\nDECLARE\n    inventory JSONB;\nBEGIN\n    IF substr(NEW.id,1,13)='search-index:' THEN RETURN NULL; END IF;\n    IF TG_OP='UPDATE' THEN\n        IF (OLD.state IN ('staged','ready','profiles','dead')) = (NEW.state IN ('staged','ready','profiles','dead'))\n            AND (NEW.state NOT IN ('staged','ready','profiles','dead') OR\n                (OLD.context=NEW.context AND OLD.repo_id=NEW.repo_id AND OLD.sequence=NEW.sequence))\n        THEN RETURN NULL; END IF;\n        -- Profile handoff redacts credentials but normally keeps the inventory.\n        -- Only skip projection writes for the same job and identical array.\n        IF OLD.state='ready' AND NEW.state='profiles'\n            AND OLD.repo_id=NEW.repo_id AND OLD.sequence=NEW.sequence THEN\n            inventory := NEW.context::jsonb->'required_objects';\n            IF jsonb_typeof(inventory)='array' AND inventory=(OLD.context::jsonb->'required_objects')\n            THEN RETURN NULL; END IF;\n        END IF;\n        DELETE FROM post_receive_object_pins WHERE repo_id=OLD.repo_id AND sequence=OLD.sequence;\n    END IF;\n    IF NEW.state NOT IN ('staged','ready','profiles','dead') THEN RETURN NULL; END IF;\n\n    inventory := NEW.context::jsonb->'required_objects';\n    -- 70,000 is the Git mirror ref limit. Check the raw array length before DISTINCT.\n    IF jsonb_typeof(inventory) IS DISTINCT FROM 'array' THEN\n        inventory := '[null]'::jsonb;\n    ELSIF jsonb_array_length(inventory)>70000 THEN\n        inventory := '[null]'::jsonb;\n    END IF;\n    INSERT INTO post_receive_object_pins(repo_id,oid,sequence)\n    SELECT DISTINCT NEW.repo_id,CASE WHEN jsonb_typeof(value)='string' AND octet_length(value #>> '{}')=40\n        THEN lower((value #>> '{}') COLLATE \"C\") ELSE '' END,NEW.sequence\n    FROM jsonb_array_elements(inventory);\n    RETURN NULL;\nEND;\n$$;"
-    ],
-    "retain80": [
-      "DROP INDEX post_receive_repository_all",
-      "ALTER TABLE post_receive_pushes SET (fillfactor=80)",
-      "CREATE OR REPLACE FUNCTION post_receive_project_pins() RETURNS trigger LANGUAGE plpgsql AS $$\nDECLARE\n    inventory JSONB;\nBEGIN\n    IF substr(NEW.id,1,13)='search-index:' THEN RETURN NULL; END IF;\n    IF TG_OP='UPDATE' THEN\n        IF (OLD.state IN ('staged','ready','profiles','dead')) = (NEW.state IN ('staged','ready','profiles','dead'))\n            AND (NEW.state NOT IN ('staged','ready','profiles','dead') OR\n                (OLD.context=NEW.context AND OLD.repo_id=NEW.repo_id AND OLD.sequence=NEW.sequence))\n        THEN RETURN NULL; END IF;\n        -- Profile handoff redacts credentials but normally keeps the inventory.\n        -- Only skip projection writes for the same job and identical array.\n        IF OLD.state='ready' AND NEW.state='profiles'\n            AND OLD.repo_id=NEW.repo_id AND OLD.sequence=NEW.sequence THEN\n            inventory := NEW.context::jsonb->'required_objects';\n            IF jsonb_typeof(inventory)='array' AND inventory=(OLD.context::jsonb->'required_objects')\n            THEN RETURN NULL; END IF;\n        END IF;\n        DELETE FROM post_receive_object_pins WHERE repo_id=OLD.repo_id AND sequence=OLD.sequence;\n    END IF;\n    IF NEW.state NOT IN ('staged','ready','profiles','dead') THEN RETURN NULL; END IF;\n\n    inventory := NEW.context::jsonb->'required_objects';\n    -- 70,000 is the Git mirror ref limit. Check the raw array length before DISTINCT.\n    IF jsonb_typeof(inventory) IS DISTINCT FROM 'array' THEN\n        inventory := '[null]'::jsonb;\n    ELSIF jsonb_array_length(inventory)>70000 THEN\n        inventory := '[null]'::jsonb;\n    END IF;\n    INSERT INTO post_receive_object_pins(repo_id,oid,sequence)\n    SELECT DISTINCT NEW.repo_id,CASE WHEN jsonb_typeof(value)='string' AND octet_length(value #>> '{}')=40\n        THEN lower((value #>> '{}') COLLATE \"C\") ELSE '' END,NEW.sequence\n    FROM jsonb_array_elements(inventory);\n    RETURN NULL;\nEND;\n$$;"
-    ]
+    "queries": {
+      "recent": "SELECT commit_sha FROM (SELECT commit_sha,MAX(sequence) AS sequence FROM code_scanning_uploads WHERE repo_id=$1 AND ref_name=$2 GROUP BY commit_sha) candidates ORDER BY sequence DESC LIMIT 101",
+      "stored": "SELECT ref_name,processing_status,substr(error,1,512) FROM (SELECT ref_name,processing_status,error,ROW_NUMBER() OVER(PARTITION BY ref_name ORDER BY sequence DESC) AS newest FROM code_scanning_uploads WHERE repo_id=$1 AND ((commit_sha=$2 AND (ref_name='refs/pull/' || CAST($3 AS TEXT) || '/head' OR ref_name=$4)) OR (ref_name='refs/pull/' || CAST($3 AS TEXT) || '/merge' AND commit_sha=ANY($5)))) statuses WHERE newest=1 ORDER BY ref_name LIMIT 3",
+      "point": "WITH wanted(ref_name,commit_sha) AS ( SELECT 'refs/pull/' || CAST($3 AS TEXT) || '/head',CAST($2 AS TEXT) UNION ALL SELECT CAST($4 AS TEXT),$2 UNION ALL SELECT 'refs/pull/' || CAST($3 AS TEXT) || '/merge',sha FROM (SELECT unnest($5::text[]) AS sha) m ), latest AS MATERIALIZED ( SELECT w.ref_name,MAX((SELECT sequence FROM code_scanning_uploads u WHERE u.repo_id=$1 AND u.ref_name=w.ref_name AND u.commit_sha=w.commit_sha ORDER BY sequence DESC LIMIT 1)) AS sequence FROM wanted w GROUP BY w.ref_name ) SELECT u.ref_name,u.processing_status,substr(u.error,1,512) FROM latest l JOIN code_scanning_uploads u ON u.sequence=l.sequence ORDER BY u.ref_name LIMIT 3"
+    },
+    "indexes": {
+      "baseline": "",
+      "revision": "repo_id,ref_name,commit_sha,sequence DESC",
+      "ordered": "repo_id,ref_name,sequence DESC,commit_sha",
+      "compact": "repo_id,ref_name,commit_sha"
+    }
+  },
+  "sqlite": {
+    "queries": {
+      "recent": "SELECT commit_sha FROM (SELECT commit_sha,MAX(sequence) AS sequence FROM code_scanning_uploads WHERE repo_id=$1 AND ref_name=$2 GROUP BY commit_sha) candidates ORDER BY sequence DESC LIMIT 101",
+      "stored": "SELECT ref_name,processing_status,substr(error,1,512) FROM (SELECT ref_name,processing_status,error,ROW_NUMBER() OVER(PARTITION BY ref_name ORDER BY sequence DESC) AS newest FROM code_scanning_uploads WHERE repo_id=$1 AND ((commit_sha=$2 AND (ref_name='refs/pull/' || CAST($3 AS TEXT) || '/head' OR ref_name=$4)) OR (ref_name='refs/pull/' || CAST($3 AS TEXT) || '/merge' AND commit_sha IN (SELECT value FROM json_each($5))))) statuses WHERE newest=1 ORDER BY ref_name LIMIT 3",
+      "point": "WITH wanted(ref_name,commit_sha) AS ( SELECT 'refs/pull/' || CAST($3 AS TEXT) || '/head',CAST($2 AS TEXT) UNION ALL SELECT CAST($4 AS TEXT),$2 UNION ALL SELECT 'refs/pull/' || CAST($3 AS TEXT) || '/merge',sha FROM (SELECT value AS sha FROM json_each($5)) m ), latest AS MATERIALIZED ( SELECT w.ref_name,MAX((SELECT sequence FROM code_scanning_uploads u WHERE u.repo_id=$1 AND u.ref_name=w.ref_name AND u.commit_sha=w.commit_sha ORDER BY sequence DESC LIMIT 1)) AS sequence FROM wanted w GROUP BY w.ref_name ) SELECT u.ref_name,u.processing_status,substr(u.error,1,512) FROM latest l JOIN code_scanning_uploads u ON u.sequence=l.sequence ORDER BY u.ref_name LIMIT 3"
+    },
+    "indexes": {
+      "baseline": "",
+      "revision": "repo_id,ref_name,commit_sha,sequence DESC",
+      "ordered": "repo_id,ref_name,sequence DESC,commit_sha",
+      "compact": "repo_id,ref_name,commit_sha"
+    }
   }
 }
