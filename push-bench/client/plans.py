@@ -51,6 +51,9 @@ def fixtures():
         yield f"""INSERT INTO block_cutoffs(owner_kind,owner_id,owner_user_id,user_id,cutoff)
                 SELECT 'user',a.id,a.id,u.id,(SELECT MAX(block_gen) FROM watches)
                 {pair} AND (u.id-b.id)%3=0"""
+    # Resolve all deferred fixture work before changing indexes.
+    if postgres:
+        yield 'SET CONSTRAINTS ALL IMMEDIATE'
     yield from config['ddl']
     for name in ['users','repositories','stars','watches','social_pairs','organization_blocks','block_cutoffs']+(['social_pair_projections'] if postgres else []):
         yield 'ANALYZE '+name
