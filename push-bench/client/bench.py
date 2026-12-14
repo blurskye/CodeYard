@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure real Git push, clone and fetch against a disposable Codeyard fixture."""
+"""Measure real pushes and concurrent API traffic on a disposable Codeyard fixture."""
 
 import argparse
 import http.client
@@ -372,8 +372,26 @@ PENDING_PUSH = "state IN ('prepared','ready','staged','profiles')"
 
 def queue_query(age_ms):
     return (
+        """WITH local_state AS MATERIALIZED (
+    SELECT d.repo_id IS NOT NULL AS dirty,
+           s.repo_id IS NULL OR s.branch<>r.default_branch
+             OR s.contribution_version<>r.contribution_version
+             OR s.write_version<>r.write_version
+             OR t.sha IS NULL OR t.branch<>r.default_branch
+             OR s.tip IS DISTINCT FROM t.sha AS stale
+    FROM repositories r
+    LEFT JOIN repository_default_tips t ON t.repo_id=r.id
+    LEFT JOIN search_snapshots s ON s.repo_id=r.id
+    LEFT JOIN search_dirty d ON d.repo_id=r.id
+    WHERE NOT r.is_stub AND NOT r.is_gist
+    LIMIT 2049
+) """
         f"SELECT count(*) FILTER (WHERE {PENDING_PUSH}), COALESCE({age_ms},0), "
-        f"count(*) FILTER (WHERE state='dead') FROM post_receive_pushes "
+        "count(*) FILTER (WHERE state='dead'), "
+        "(SELECT count(*) FROM repository_writes WHERE finished=0), "
+        "(SELECT count(*) FROM local_state), "
+        "(SELECT count(*) FROM local_state WHERE dirty), "
+        "(SELECT count(*) FROM local_state WHERE stale) FROM post_receive_pushes "
         f"WHERE {PENDING_PUSH} OR state='dead'"
     )
 
@@ -499,7 +517,7 @@ class DatabaseIo:
             def query():
                 with closing(sqlite3.connect(uri, uri=True, timeout=1)) as connection:
                     try:
-                        count, age, dead = connection.execute(SQLITE_QUEUE).fetchone()
+                        count, age, dead, *self.index = connection.execute(SQLITE_QUEUE).fetchone()
                     except sqlite3.OperationalError:
                         return 1, ""
                     return 0, f"{count}|{age}|{dead}"
@@ -507,15 +525,22 @@ class DatabaseIo:
             def query():
                 code, output = self.pg.query(POSTGRES_QUEUE, timeout=10)
                 fields = output.strip().split("|")
-                if code or len(fields) != 3 + len(QUEUE_BREAKDOWN):
+                if code or len(fields) != 7 + len(QUEUE_BREAKDOWN):
                     return 1, ""
                 if not all(re.fullmatch(r"[0-9]+", value) for value in fields[3:]):
                     return 1, ""
-                self.queue_counts = list(map(int, fields[3:]))
+                self.index = list(map(int, fields[3:7]))
+                self.queue_counts = list(map(int, fields[7:]))
                 if str(sum(self.queue_counts[:5])) != fields[0]:
                     return 1, ""
                 return 0, "|".join(fields[:3])
-        return queue_sample(query)
+        result = queue_sample(query)
+        if self.index[1] != 9 or not all(type(v) is int and 0 <= v <= 9 for v in self.index):
+            raise BenchError("unexpected repository inventory")
+        return result
+
+    def unfinished(self):
+        return self.index != [0, 9, 0, 0]
 
     def difference(self, before, after):
         start, old_syncs, old_wait, log_start = before
@@ -965,6 +990,60 @@ def cgroup_psi(kind):
     except OSError:
         return None
 
+def pg_clock(root, servers):
+    """Procfs estimate. A process reaped during the walk can disappear from
+    both totals. Require a stable, direct-child postmaster tree and waited
+    counter. Record even failed brackets; never repair a negative delta."""
+    def stat(pid):
+        s = read_limited(f"/proc/{pid}/stat").rsplit(")", 1)[1].split()
+        return int(s[1]), int(s[19]), int(s[11])+int(s[12]), int(s[13])+int(s[14])
+
+    def members(pid):
+        children = read_limited(f"/proc/{pid}/task/{pid}/children").split()
+        if len(children) > 1024:
+            raise BenchError("too many postmaster children")
+        return tuple(sorted(map(int, children)))
+
+    started = time.monotonic()
+    attempts = []
+    for _ in range(2):
+        begin = time.monotonic()
+        parent, birth, own, waited = stat(root)
+        first = members(root)
+        valid = len(first) == len(set(first))
+        ticks = own + waited
+        outcome = "changed"
+        try:
+            for pid in first:
+                ppid, _, self_ticks, child_ticks = stat(pid)
+                if ppid != root or members(pid):
+                    valid = False
+                    break
+                if sorted(os.sched_getaffinity(pid)) != servers:
+                    raise BenchError("database descendant placement changed")
+                ticks += self_ticks + child_ticks
+            last = members(root)
+            p2, b2, _, w2 = stat(root)
+            if valid and first == last and (parent, birth, waited) == (p2, b2, w2):
+                outcome = "stable"
+        except (FileNotFoundError, ProcessLookupError):
+            outcome = "vanished"
+        end = time.monotonic()
+        attempts.append([begin, end, outcome])
+        if outcome == "stable" or end - started >= .025:
+            break
+    if outcome != "stable":
+        # Retain an unqualified estimate for diagnostics only.
+        ticks = proc_tree(root)[0]
+    return ticks, dict(source="procfs_estimate", unit="ticks", pid=root,
+                       start=birth, attempts=attempts)
+
+
+
+def boundary(s):
+    return s["app_ticks"], s["pages"], s["own"], s["pg_ticks"]
+
+
 def observe(pid, pg):
     t=time.monotonic()
     servers=cpu_mask('CY_SERVER')
@@ -988,13 +1067,36 @@ def observe(pid, pg):
             cpus[int(name[3:])]=list(map(int,v[:8]))
     if set(cpus)!=set(range(os.cpu_count())):
         raise BenchError('incomplete CPU clock')
-    service=proc_tree(pid)[0]+(proc_tree(pg)[0] if pg else 0)
+    app,pages,own=proc_tree(pid)
+    pg_ticks,clock=pg_clock(pg,servers) if pg else (None,None)
+    service=app+(pg_ticks or 0)
     usage=os.times()
-    return dict(t=t,cpu=cpus,service=service,
+    return dict(t=t,cpu=cpus,service=service,app_ticks=app,own=own,
+                pages=pages,pg_ticks=pg_ticks,pg_clock=clock,
                 client=usage.user+usage.system+usage.children_user+usage.children_system,
                 io=psi('io'),run=psi('cpu'),
                 io_cgroup=cgroup_psi('io'),run_cgroup=cgroup_psi('cpu'),
                 cg=cg_sample(),cost=time.monotonic()-t)
+
+
+def exact_history(name, accepted, seed, timeout):
+    # Compare every parent, down to the pre-window anchor. Stay under command()'s 64 KiB tail.
+    expected = [seed, *(oid for oid, _, _ in accepted)]
+    tip = "FETCH_HEAD"
+    while len(expected) > 1:
+        n = min(256, len(expected)-1)
+        code, out = command(["git", "-C", name, "rev-list", "--parents",
+                             f"--max-count={n}", tip], env=GIT_ENV, timeout=timeout)
+        lines = out.splitlines()
+        if code != 0 or len(lines) != n:
+            return False
+        for line in lines:
+            oid = expected.pop()
+            if line.split() != [oid, *expected[-1:]]:
+                return False
+        if expected:
+            tip = expected[-1]
+    return True
 
 
 def workload(fixture, operation, transport, count, pid, folder, io=None):
@@ -1002,6 +1104,11 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
     prepared = [fixture.client(folder, i, operation, transport) for i in range(count)]
     clients = [(index, client) for index, (client, _) in enumerate(prepared) if client is not None]
     prepare_errors = Counter(error for _, error in prepared if error is not None)
+    histories = [None] * count
+    for i, (path, _, _, _) in clients:
+        code, anchor = command(["git", "-C", path, "rev-parse", "HEAD"], env=GIT_ENV, timeout=args.timeout)
+        assert not code and re.fullmatch("[0-9a-f]{40}", anchor.strip())
+        histories[i] = dict(anchor=anchor.strip(), exact=False, tip=None)
     # Every row may start from a commit made by an earlier row. Its first
     # candidate must still change the tree even when both serials are zero.
     row_id = secrets.token_hex(8)
@@ -1013,9 +1120,8 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
 
     def open_window():
         nonlocal started, deadline, baseline_ticks, baseline_pages, baseline_own, baseline_pg, rss_peak
-        baseline_ticks, baseline_pages, baseline_own = proc_tree(pid) if pid else (0, 0, 0)
-        baseline_pg = proc_tree(fixture.postmaster)[0] if fixture.postmaster else None
         baseline = observe(pid, fixture.postmaster)
+        baseline_ticks, baseline_pages, baseline_own, baseline_pg = boundary(baseline)
         samples.append(baseline)
         rss_peak = max(rss_peak, baseline_pages * page_size)
         started = time.monotonic()
@@ -1100,21 +1206,25 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
         before_io = io.snapshot()
     initial_limit = time.monotonic() + args.timeout
     initial = io.pending()
-    while initial[0] and not initial[2] and time.monotonic() < initial_limit:
+    while (initial[0] or io.unfinished()) and not initial[2] and time.monotonic() < initial_limit:
         time.sleep(0.25)
         initial = io.pending()
-    if initial != (0, 0, 0):
+    if initial != (0, 0, 0) or io.unfinished():
         raise BenchError("fixture queue not empty")
+    at_seed = [time.monotonic(), *io.index, *initial]
     dead_before = initial[2]
     queue_series = []
     stages = []
-    def sample_stages():
+    index_states = []
+    def sample_stages(values):
+        assert len(index_states) < 260
+        index_states.append([time.monotonic(), *io.index, *values])
         if io.url:
             stages.append([time.monotonic() - started, *io.queue_counts])
     def queue_point():
         begin = time.monotonic()
         values = io.pending()
-        sample_stages()
+        sample_stages(values)
         queue_series.append([begin-started, time.monotonic()-begin, *values])
     def wait_until(target):
         remaining = target - time.monotonic()
@@ -1139,10 +1249,9 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
                     samples.append(observe(pid,fixture.postmaster))
                     queue_point()
             wait_until(deadline)
-            window, _, window_own = proc_tree(pid)
-            window_pg = proc_tree(fixture.postmaster)[0] if fixture.postmaster else None
-            samples.append(observe(pid,fixture.postmaster))
             boundary_lag = time.monotonic() - deadline
+            samples.append(observe(pid, fixture.postmaster))
+            window, _, window_own, window_pg = boundary(samples[-1])
             queue_point()
             results = [p.result() for p in pending]
             read_result = reads.result()
@@ -1153,25 +1262,24 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
             if sampler and sampler.ident is not None:
                 sampler.join()
         after = time.monotonic()
-        active, _, active_own = proc_tree(pid)
-        active_pg = proc_tree(fixture.postmaster)[0] if fixture.postmaster else None
+        pre_drain = observe(pid, fixture.postmaster)
+        active, _, active_own, active_pg = boundary(pre_drain)
         drain_elapsed = 0
         queue_at_end = queue_final = None
         if args.drain_queue:
             queue_at_end = queue_final = io.pending()
-            sample_stages()
+            sample_stages(queue_final)
             drain_deadline = after + args.timeout
-            while queue_final[0] and time.monotonic() < drain_deadline:
+            while (queue_final[0] or io.unfinished()) and time.monotonic() < drain_deadline:
                 time.sleep(0.25)
                 queue_final = io.pending()
-                sample_stages()
-            drain_elapsed = time.monotonic() - after
+                sample_stages(queue_final)
+            drain_elapsed = index_states[-1][0] - after
         samples.append(observe(pid,fixture.postmaster))
         end_us = time.time_ns() // 1000
         ends = [p.stat().st_size if p.is_file() else 0 for p in traces]
-        final_ticks, pages, final_own = proc_tree(pid) if pid else (0, 0, 0)
-        pg_cpu = (max(0, proc_tree(fixture.postmaster)[0] - pg_ticks) / tick_hz
-                  if pg_ticks is not None else None)
+        final_ticks, pages, final_own, pg_end = boundary(samples[-1])
+        pg_cpu = (pg_end - pg_ticks) / tick_hz if pg_ticks is not None else None
     storage_after = storage_counts(io, pid)
     admissions = run_rows(io, watermark)
     reconcile_issues(io, api_result)
@@ -1189,8 +1297,6 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
         assert warnings == sum(v for k, v in refusals.items() if k.startswith("fallback:"))
     server_own = (final_own - own) / tick_hz if pid else None
     cpu = (final_ticks - ticks) / tick_hz if pid else None
-    if cpu is not None and cpu < 0:
-        cpu = None
     values = list(itertools.chain.from_iterable(row[0] for row in results))
     errors, drained = prepare_errors, Counter()
     verified = verified_late = missing = 0
@@ -1207,6 +1313,12 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
                     errors[f"verification fetch: {status}"] += 1
                     missing += len(accepted)
                     continue
+                code, tip = command(["git", "-C", name, "rev-parse", "FETCH_HEAD"], env=GIT_ENV, timeout=args.timeout)
+                assert not code and re.fullmatch("[0-9a-f]{40}", tip.strip())
+                history = histories[index]
+                history["tip"] = tip.strip()
+                history["exact"] = tip.strip() == accepted[-1][0] and exact_history(
+                    name, accepted, history["anchor"], args.timeout)
                 for oid, in_window, triggers in accepted:
                     receipts.append([index, oid, in_window, triggers])
                     if triggers:
@@ -1227,7 +1339,7 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
                     states=dict(Counter(a[5] for a in admissions)))
     successes = len(values) + drained["ok"]
     all_pushes = values + [t for result in results for t in result[4]]
-    row = dict(receipts=receipts, admissions=admissions, path_warnings=warnings, refusals=refusals,
+    row = dict(histories=histories, receipts=receipts, admissions=admissions, path_warnings=warnings, refusals=refusals,
                storage=[storage_before, storage_after], all_ms=latency(all_pushes), under50=sum(t < .05 for t in all_pushes), api=api_result, workflow=workflow, reads=read_result, transport=transport, operation=operation, clients=count,
                prepared_clients=len(clients), completed=len(values),
                rate=len(values) / args.seconds, ms=latency(values), errors=dict(errors),
@@ -1246,8 +1358,9 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
     clients_done_pg = active_pg
     active_pg = (window_pg - pg_ticks)/tick_hz if window_pg is not None else None
     tail_pg = (clients_done_pg - window_pg)/tick_hz if clients_done_pg is not None else None
-    drain_pg = pg_cpu - (clients_done_pg-pg_ticks)/tick_hz if clients_done_pg is not None else None
-    row.update(samples=samples, hz=tick_hz, servers=cpu_mask("CY_SERVER"), client_mask=cpu_mask("CY_CLIENT"), topo=topology())
+    drain_pg = (pg_end-clients_done_pg)/tick_hz if clients_done_pg is not None else None
+    row.update(window_started=started, pre_drain=pre_drain, index_states=index_states, seed_state=at_seed,
+               samples=samples, hz=tick_hz, servers=cpu_mask("CY_SERVER"), client_mask=cpu_mask("CY_CLIENT"), topo=topology())
     row.update(queue_stages=stages, queue_series=queue_series, initial=initial, boundary_lag=boundary_lag,
                writers=len({state[1] for _, state in clients}),
                active_cpu=active_cpu, active_self=active_self,
@@ -1276,7 +1389,7 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
         if successes and not statements:
             raise BenchError("SQLx diagnostic logged no statements")
     if pid and operation == "push" and successes and cpu is not None:
-        children = max(0, cpu - server_own)
+        children = cpu - server_own
         hooks = hook_cpu(hook_trace, hook_offset, end_us)
         row["cpu_per_accepted"] = {
             "server_and_database": (cpu + (pg_cpu or 0)) / successes,
@@ -1285,7 +1398,7 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
             "postgres": pg_cpu / successes if pg_cpu is not None else None,
             "hook_startup": hooks.get("startup", 0) / successes if hooks else None,
             "hook_total": hooks.get("total", 0) / successes if hooks else None,
-            "other_descendants": max(0, children - hooks.get("total", 0)) / successes if hooks else None,
+            "other_descendants": (children - hooks.get("total", 0)) / successes if hooks else None,
         }
     if args.count_db_io:
         # Include a fixed tail for async replay and PostgreSQL statistics reporting.
@@ -1519,6 +1632,9 @@ def display(row):
 
 
 def main(args):
+    assert args.binary and args.verify_push and args.drain_queue
+    assert args.topology == "isolated" and args.repositories == 8 and args.clients == [8]
+    assert args.operations == ["push"] and args.seconds == args.timeout == 60
     output = args.output.resolve() if args.output else None
     if output:
         output.mkdir(mode=0o700, parents=True)
@@ -1560,6 +1676,10 @@ def main(args):
                     raise BenchError("unexpected initial CPU selection")
                 os.sched_setaffinity(0,cpu_mask("CY_CLIENT"))
                 fixture = Fixture(args, work, base, ssh, postmaster)
+                code, seed = command(["git", "-C", fixture.source, "rev-parse", "HEAD"],
+                                     env=GIT_ENV, timeout=args.timeout)
+                assert not code and re.fullmatch("[0-9a-f]{40}", seed.strip())
+                meta["seed"] = seed.strip()
                 # Match each numbered writer to its real, accepted repository role.
                 membership = """SELECT count(*),count(*) FILTER (WHERE u.is_admin),
                        count(*) FILTER (WHERE u.id=r.owner_user_id),
@@ -1578,9 +1698,9 @@ def main(args):
                 meta["membership"] = member
                 assert member == "8|0|4|4"
                 until = time.monotonic() + args.timeout
-                while io.pending()[0] and time.monotonic() < until:
+                while (io.pending()[0] or io.unfinished()) and time.monotonic() < until:
                     time.sleep(.25)
-                assert io.pending() == (0, 0, 0)
+                assert io.pending() == (0, 0, 0) and not io.unfinished()
                 prove["serial"] = issue_traffic(fixture)
                 reconcile_issues(io, prove["serial"])
                 meta.update(setup_seconds=time.monotonic() - start, users=len(fixture.accounts),
@@ -1604,7 +1724,7 @@ def main(args):
                              "cpu-images.txt", "cpu-samples.bin"):
                     if (work / name).is_file():
                         shutil.copyfile(work / name, output / name)
-    if any(r.get("unverified") or r.get("queue_pending_after_drain")
+    if any(any(not h or not h["exact"] for h in r["histories"]) or r.get("unverified") or r.get("queue_pending_after_drain") or r["index_states"][-1][1:5] != [0, 9, 0, 0]
            or r.get("queue_dead_before") != r.get("queue_dead_after") for r in prove["rows"]):
         raise BenchError("unverified acknowledgements, unfinished work or changed dead-letter count")
     for operation, transport in itertools.product(args.operations, args.transport):

@@ -50,3 +50,10 @@ for r in data["rows"]:
     w = r["workflow"]
     assert w["expected"] == w["found"] > 0 and not w["missing"] and not w["unexpected"]
     assert w["states"] == {"queued": w["found"]}
+
+    assert r["seed_state"][1:] == r["index_states"][-1][1:] == [0, 9, 0, 0, 0, 0, 0]
+    assert len(r["histories"]) == n and all(v and v["exact"] for v in r["histories"])
+first, second = data["rows"]
+assert all(a["tip"] == b["anchor"] for a,b in zip(first["histories"], second["histories"], strict=True))
+
+assert all(v["anchor"] == c["seed"] for v in first["histories"])

@@ -1,4 +1,4 @@
-name: Measure routed Git pushes across two native cells
+name: Measure mixed Git and API traffic through local search completion
 on:
   push:
     branches: [codeyard-push-bench]
@@ -9,7 +9,7 @@ permissions:
 jobs:
   push:
     runs-on: ubuntu-24.04
-    timeout-minutes: 65
+    timeout-minutes: 95
     strategy:
       fail-fast: false
       matrix:
@@ -18,6 +18,7 @@ jobs:
     env:
       PG_MAJOR: "19"
       FIRST: ${{ matrix.first }}
+      LAYOUT: isolated
       DB_ORDER: ${{ matrix.order }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -46,14 +47,28 @@ jobs:
           sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends "postgresql-$PG_MAJOR" "postgresql-client-$PG_MAJOR" "postgresql-$PG_MAJOR-jit"
           dpkg-query -W "postgresql-$PG_MAJOR" "postgresql-$PG_MAJOR-jit"
           test -s "/usr/lib/postgresql/$PG_MAJOR/lib/llvmjit.so"
-      - name: Measure one busy cell, balanced, skewed and shared repositories
+      - name: Measure pushes, reads and durable workflow admission
         working-directory: push-bench
-        run: bash run-cells.sh
+        run: |
+          set -euo pipefail
+          # Each database runs first on both an HTTP-first and an SSH-first host.
+          case "$DB_ORDER:$FIRST" in
+            forward:http) cases=(next-sqlite next-postgres) ;;
+            reverse:http) cases=(next-postgres next-sqlite) ;;
+            forward:ssh)  cases=(next-sqlite next-postgres) ;;
+            reverse:ssh)  cases=(next-postgres next-sqlite) ;;
+            *) exit 2 ;;
+          esac
+          status=0
+          for mode in "${cases[@]}"; do
+            BUILD="${mode%-*}" ENGINE="${mode#*-}" bash run.sh || status=1
+          done
+          exit "$status"
       - name: Upload measurements
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: cells-${{ matrix.order }}-${{ matrix.first }}
+          name: paired-${{ matrix.order }}-${{ matrix.first }}
           path: push-bench/results/
           retention-days: 14
           if-no-files-found: error
