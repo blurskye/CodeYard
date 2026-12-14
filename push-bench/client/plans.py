@@ -1,4 +1,4 @@
-"""Disposable full-schema Codeyard notification scope tickets and last-slot contention diagnostic."""
+"""Disposable full-schema Codeyard notification budget rebuild, rollback and multi-shard locking diagnostic."""
 from contextlib import closing
 from pathlib import Path
 import subprocess as sp
@@ -68,11 +68,11 @@ def sample(work,url,conn,mode):
       SELECT u.id,'fixture-'||i,'/fixture-'||i||'.git' FROM n JOIN users u ON u.username='bench0'""",
         "INSERT INTO post_receive_repo_capacity(repo_id,pending) SELECT id,0 FROM repositories"])
     assert run("SELECT count(*),min(id),max(id) FROM repositories")=="64|1|64"
-    values=dict(mode=mode,version=version,marks=[],checks=[],locks=[],writes=[])
+    values=dict(mode=mode,version=version,marks=[],checks=[],locks=[],writes=[],rebuild=[],damage=[],cycles=[])
     parts={'scan':0,'single':1,'split':16,'keys':1,'slots':1}[mode]
     compact=mode in ('keys','slots')
     if parts:
-        tx(config[engine][mode])
+        tx(config[engine]['ddl'])
     tx(["INSERT INTO organizations(name) VALUES('fixture-org')"])
     assert run("SELECT id FROM organizations WHERE name='fixture-org'")=="1"
     counts="SELECT count(*),coalesce(sum(CASE WHEN repo_id=1 THEN 1 ELSE 0 END),0) FROM notification_fanout WHERE state='pending'"
@@ -83,25 +83,25 @@ def sample(work,url,conn,mode):
         if mode=='slots':
             projected="""SELECT org_id IS NOT NULL,coalesce(repo_id,org_id),count(*)
                          FROM notification_fanout WHERE state='pending' GROUP BY 1,2"""
-            exact="SELECT organization,scope,count(*) FROM notification_pending GROUP BY 1,2"
+            exact="SELECT organization,scope,count(*) FROM notification_fanout_budget GROUP BY 1,2"
             assert run("SELECT count(*) FROM ("+projected+" EXCEPT "+exact+")")=='0'
             assert run("SELECT count(*) FROM ("+exact+" EXCEPT "+projected+")")=='0'
             assert run("SELECT count(*) FROM ("+exact+" HAVING min(slot)<>1 OR max(slot)<>count(*))")=='0'
-            ledger=run("SELECT count(*) FROM notification_pending")
+            ledger=run("SELECT count(*) FROM notification_fanout_budget")
             assert ledger==str(n)
         elif compact:
             projected="""SELECT org_id IS NOT NULL,coalesce(repo_id,org_id),occurrence
                          FROM notification_fanout WHERE state='pending'"""
-            exact="SELECT organization,scope,occurrence FROM notification_pending"
+            exact="SELECT organization,scope,occurrence FROM notification_fanout_budget"
             assert run("SELECT count(*) FROM ("+projected+" EXCEPT "+exact+")")=='0'
             assert run("SELECT count(*) FROM ("+exact+" EXCEPT "+projected+")")=='0'
-            ledger=run("SELECT count(*) FROM notification_pending")
+            ledger=run("SELECT count(*) FROM notification_fanout_budget")
             assert ledger==str(n)
         elif parts:
             ledger=run(f"""WITH occupied AS (SELECT coalesce(repo_id,org_id)%{parts} AS slot,count(*) AS cnt
                  FROM notification_fanout WHERE state='pending' GROUP BY coalesce(repo_id,org_id)%{parts})
                  SELECT count(*),sum(b.pending),sum(b.budget),sum(abs(b.pending-coalesce(o.cnt,0)))
-                 FROM notification_budget b LEFT JOIN occupied o ON b.id=o.slot""")
+                 FROM notification_fanout_budget b LEFT JOIN occupied o ON b.id=o.slot""")
             assert ledger==f'{parts}|{n}|10000|0',(phase,ledger)
         values['checks'].append([phase,actual,ledger])
     def event(key,repo=1,org=False):
@@ -263,10 +263,10 @@ def sample(work,url,conn,mode):
                 code=conn.execute('EXPLAIN '+probe).fetchmany(4096)
                 assert len(code)<4096 and any(c[1]=='Count' for c in code)
                 values['opcount']=sum(c[1]=='Count' for c in code)
-                probe_sql=("SELECT max(slot) FROM notification_pending WHERE organization=0 AND scope=1" if mode=='slots'
-                           else "SELECT 1 FROM notification_pending WHERE organization=0 AND scope=1 LIMIT 1 OFFSET 256")
+                probe_sql=("SELECT max(slot) FROM notification_fanout_budget WHERE organization=0 AND scope=1" if mode=='slots'
+                           else "SELECT 1 FROM notification_fanout_budget WHERE organization=0 AND scope=1 LIMIT 1 OFFSET 256")
                 plan=conn.execute("EXPLAIN QUERY PLAN "+probe_sql).fetchmany(5)
-                values['pages']=run("SELECT count(*),sum(pgsize),sum(payload) FROM dbstat WHERE name='notification_pending'")
+                values['pages']=run("SELECT count(*),sum(pgsize),sum(payload) FROM dbstat WHERE name='notification_fanout_budget'")
                 assert int(values['pages'].split('|')[0])>0
                 assert any("USING PRIMARY KEY" in c[3] for c in plan)
                 values['scope_plan']=plan
@@ -281,6 +281,108 @@ def sample(work,url,conn,mode):
     check('reused-global',10000)
     tx(["DELETE FROM notification_fanout"])
     check('terminal',0)
+    if parts:
+        queries=config[engine]
+        verify=queries['NOTIFICATION_MISMATCH']
+        seed=queries['NOTIFICATION_SEED']
+        rebuild=queries['REBUILD_NOTIFICATION_BUDGET']
+        charges='notification_fanout_budget'
+        assert run(verify)==str(0)
+        def rebuild_case(label,n):
+            assert run(verify)=='0'
+            # Mimic excluded destination projection. Actual copy owns both
+            # maintenance leases and disables the source-row triggers on load.
+            reset=('UPDATE '+charges+' SET budget=625,pending=0' if postgres else 'DELETE FROM '+charges)
+            tx([reset])
+            assert run(seed)=='0' and run(verify)==str(int(n!=0))
+            tx([rebuild])
+            assert run(verify)=='0'
+            if n:assert int(run(seed))!=0
+            assert int(run(counts).split('|')[0])==n
+            values['rebuild'].append([label,n])
+        def corruption(label,statement):
+            if postgres:
+                answer=run('BEGIN; '+statement+'; '+verify+'; ROLLBACK')
+            else:
+                conn.execute('BEGIN IMMEDIATE')
+                try:
+                    run(statement)
+                    answer=run(verify)
+                finally:conn.rollback()
+            assert answer=='1' and run(verify)=='0',label
+            values['damage'].append(label)
+        rebuild_case('empty',0)
+        if postgres:
+            corruption('missing-seed','DELETE FROM '+charges+' WHERE id=2')
+            corruption('excess-budget','UPDATE '+charges+' SET budget=626 WHERE id=2')
+            corruption('orphan','UPDATE '+charges+' SET pending=1 WHERE id=2')
+        else:
+            corruption('orphan','INSERT INTO '+charges+' VALUES(0,1,1)')
+        # An intentionally uneven distribution: all three repositories
+        # hash to the same shard, plus an organization with the same ID.
+        tx([populate(1,220,'1','skewA'),populate(1,220,'17','skewB'),
+            populate(1,220,'33','skewC'),populate(1,52,'1','skewD',True)])
+        rebuild_case('skew',712)
+        if postgres:
+            assert run('SELECT pending FROM '+charges+' WHERE id=1')=='712'
+            corruption('wrong-shard','UPDATE '+charges+' SET pending=CASE id WHEN 1 THEN pending-1 ELSE pending+1 END WHERE id IN (1,2)')
+        else:
+            corruption('hole','DELETE FROM '+charges+' WHERE organization=0 AND scope=17 AND slot=51')
+            corruption('shift','UPDATE '+charges+' SET slot=228 WHERE organization=0 AND scope=17 AND slot=51')
+            corruption('wrong-kind','UPDATE '+charges+' SET organization=1 WHERE scope=17')
+        tx(["UPDATE notification_fanout SET state='done' WHERE occurrence='skewA:5'",
+            "UPDATE notification_fanout SET state='dead',error_code='fixture' WHERE occurrence='skewC:17'",
+            "UPDATE notification_fanout SET state='cancelled' WHERE occurrence='skewD:7'"])
+        rebuild_case('terminal-mix',709)
+        tx(["UPDATE notification_fanout SET state='pending',error_code=NULL WHERE occurrence='skewC:17'",
+            "DELETE FROM notification_fanout WHERE occurrence='skewD:8'"])
+        assert run(verify)=='0'
+        tx(['DELETE FROM notification_fanout'])
+        rebuild_case('cleared',0)
+        if postgres:
+            # First turns use separate repos, second turns use two further
+            # repos, but together they take budgets in opposite orders.
+            # Both sessions unconditionally discard their work.
+            def cycle(left,right):
+                procs=[]
+                try:
+                    for repo in (left,right):
+                        args=['psql','--dbname='+pg.url,'-XAtq','-v','ON_ERROR_STOP=1','-v','VERBOSITY=verbose']
+                        p=sp.Popen(args,env=pg.env,stdin=sp.PIPE,stdout=sp.PIPE,stderr=sp.PIPE)
+                        procs.append(p)
+                        p.stdin.write(("SET idle_in_transaction_session_timeout='20s'; SET statement_timeout='8s'; BEGIN;"+
+                                       event('first-'+str(repo),repo)+"; SELECT 'held';\n").encode())
+                        p.stdin.flush()
+                        assert select.select([p.stdout],[],[],10)[0] and p.stdout.readline()==b'held\n'
+                    for p,repo in zip(procs,(right+16,left+16)):
+                        p.stdin.write((event('second-'+str(repo),repo)+"; SELECT 'ok'; ROLLBACK;\n").encode())
+                        p.stdin.flush()
+                    labels=[]
+                    for p in procs:
+                        o,e=p.communicate(timeout=12)
+                        if p.returncode:
+                            assert b'40P01:' in e and b'notification_fanout_budget' in e,e[-500:]
+                            labels.append('budget-deadlock')
+                        else:
+                            assert o.strip()==b'ok'
+                            labels.append('ok')
+                    assert sorted(labels)==['budget-deadlock','ok']
+                    assert run(counts)=='0|0' and run(verify)=='0'
+                    values['cycles'].append([left,right,labels])
+                finally:
+                    for p in procs:
+                        if p.poll() is None:p.kill()
+                        p.wait(timeout=5)
+            cycle(1,2)
+            cycle(2,1)
+    if parts:
+        for start in range(1,10001,500):tx([populate(start,start+499,'(1+i%64)','copy')])
+        rebuild_case('full',10000)
+        tx([event('full-extra')],refuse=True)
+        tx(["DELETE FROM notification_fanout WHERE occurrence='copy:1'",event('full-last')])
+        assert run(verify)=='0'
+        tx(['DELETE FROM notification_fanout'])
+        assert run(verify)=='0' and run(counts)=='0|0'
     result['samples'].append(values)
     print(engine,mode,'complete',values['locks'])
 
@@ -289,7 +391,7 @@ def main():
     args=bench.parse_args()
     pg=os.environ.get("GITSERV_TEST_DATABASE_URL")
     assert bool(pg)==postgres and args.binary and not args.url
-    modes=['scan']+(['split'] if postgres else ['keys','slots'])
+    modes=['scan','split' if postgres else 'slots']
     for mode in (reversed(modes) if reverse else modes):
         print('start',mode)
         with tempfile.TemporaryDirectory() as temp, bench.disposable_database(pg) as url:
