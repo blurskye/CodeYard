@@ -61,7 +61,7 @@ export GITSERV_TEST_DATABASE_URL="postgres://$role:$PGPASSWORD@127.0.0.1:$port/g
 GITSERV_TEST_POSTGRES_MARKER=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
 export GITSERV_TEST_POSTGRES_MARKER
 (umask 077; OWNED_PG_URL=$GITSERV_TEST_DATABASE_URL python3 -I "$scripts/owned-postgres.py" register "$(command -v psql)")
-# PGDG ships LLVM separately. Validate the live provider before the timed work.
-available=$(PGCONNECT_TIMEOUT=5 timeout 15 psql -XAtw -h "$pg" -p "$port" -U "$role" -d gitserv_test -v ON_ERROR_STOP=1 -c 'SELECT pg_jit_available()')
+# PostgreSQL 19 defaults to JIT off. Load LLVM only in this probe connection.
+available=$(PGOPTIONS='-c jit=on' PGCONNECT_TIMEOUT=5 timeout 15 psql -XAtw -h "$pg" -p "$port" -U "$role" -d gitserv_test -v ON_ERROR_STOP=1 -c 'SELECT pg_jit_available()')
 [[ $available == t ]] || { echo 'PostgreSQL JIT provider unavailable.' >&2; exit 1; }
 "$@"

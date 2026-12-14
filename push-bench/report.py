@@ -13,14 +13,21 @@ assert c["statement_cache"] == "server-default"
 assert c["replay_workers"] is c["postgres_pool"] is c["receive_slots"] is None
 if c["database"] == "postgres":
     print("postgres settings", c["settings"])
-    assert c["settings"] == ["190000", "auto", "on", "on", "on", "on"]
+    assert c["settings"] == ["190000", "auto", "off", "on", "on", "on"]
     print("JIT available and cost thresholds", c["jit"])
-    assert c["jit"] == ["t", "100000", "500000", "500000"]
+    assert c["jit"] == ["f", "100000", "500000", "500000"]
 else:
     assert c["journal"] == "wal"
 assert c["build"] == os.environ["BUILD"]
 assert c["role"] == "mixed" and c["membership"] == "8|0|4|4"
 assert c["db_order"] == os.environ["DB_ORDER"]
+for r in data["rows"]:
+    on, late, n = r["verified"], r["verified_late"], r["clients"]
+    elapsed = r["wall_seconds"] + r["queue_drain_seconds"]
+    print(f"Preview {c['build']} {c['database']} {r['transport']} C{n} verified={on} late={late} verified/s={on/60:.3f} "
+          f"batch/s={(on+late)/elapsed:.3f} p95_ms={r['ms'][1]} pending={r['queue_pending']} "
+          f"drain_s={r['queue_drain_seconds']:.3f} errors={r['errors']} tail={r['drain']} "
+          f"reads={r['reads']} workflow={r['workflow']}")
 for label, api in [("serial", data["serial"]), *((r["transport"], r["api"]) for r in data["rows"])]:
     print(label, api["samples"], api["errors"])
     assert api["writes"] == {"ack:once": api["samples"]["create"]["n"]}
@@ -29,13 +36,6 @@ for label, api in [("serial", data["serial"]), *((r["transport"], r["api"]) for 
     assert len(counts) == 1 and min(counts) > 0
     if label == "serial":
         assert counts == {48}
-for r in data["rows"]:
-    on, late, n = r["verified"], r["verified_late"], r["clients"]
-    elapsed = r["wall_seconds"] + r["queue_drain_seconds"]
-    print(f"{r['transport']} C{n} verified={on} late={late} verified/s={on/60:.3f} "
-          f"batch/s={(on+late)/elapsed:.3f} p95_ms={r['ms'][1]} pending={r['queue_pending']} "
-          f"drain_s={r['queue_drain_seconds']:.3f} errors={r['errors']} tail={r['drain']} "
-          f"reads={r['reads']} workflow={r['workflow']}")
 assert [(r["transport"], r["clients"]) for r in data["rows"]] == [
     (wire, n) for wire in (["http", "ssh"] if os.environ["FIRST"] == "http" else ["ssh", "http"])
     for n in (8,)]
