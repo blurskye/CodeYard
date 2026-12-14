@@ -1,4 +1,4 @@
-"""Disposable full-schema Codeyard analysis history lookup diagnostic."""
+"""Disposable full-schema Codeyard engagement skew diagnostic."""
 from contextlib import closing
 from pathlib import Path
 import hashlib
@@ -24,27 +24,36 @@ config = json.loads(Path(__file__).with_name("page-sql.json").read_bytes())[engi
 result = dict(engine=engine, order=order, revision=os.environ["GITHUB_SHA"],
               run=int(os.environ["GITHUB_RUN_ID"]), attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]),
               samples=[], sizes={})
-head = 'a'*40
-branch = 'refs/heads/review'
-merge = 'refs/pull/17/merge'
-pull = 'refs/pull/17/head'
-shas = [hashlib.sha1(f"revision-{i}".encode()).hexdigest() for i in range(150)]
-variants = dict(typical=(branch,shas[-4:]),many=(branch,shas[-100:]),absent=(None,[]),
-                alias=(merge,[shas[30],shas[30],shas[12]]))
-def fixtures():
-    yield """WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<128)
-      INSERT INTO repositories(owner_user_id,name,disk_path)
-      SELECT u.id,'review-'||i,'/fixture-'||i||'.git' FROM n JOIN users u ON u.username='bench0'"""
-    yield """WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<256)
-      INSERT INTO code_scanning_uploads(id,repo_id,ref_name,commit_sha,sarif,processing_status,created_at)
-      SELECT 'unrelated-'||r.id||'-'||i,r.id,'refs/heads/other-'||(i%7),'"""+head+"""','{}','complete','2026-01-01T00:00:00Z'
-      FROM repositories r CROSS JOIN n"""
-    for k,(name,commit) in enumerate([(branch,head),(pull,head),(merge,head)]+[(merge,x) for x in shas]):
-        yield f"""WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{512 if k<2 else 8})
-          INSERT INTO code_scanning_uploads(id,repo_id,ref_name,commit_sha,sarif,processing_status,error,created_at)
-          SELECT 'review-{k}-'||i,1,'{name}','{commit}','{{}}',
-          CASE WHEN i%2=1 THEN 'complete' ELSE 'failed' END, 'error-{k}-'||i,'2026-02-01T00:00:00Z' FROM n ORDER BY i"""
+sizes=[0,1,8,32,128,2048]
+owners=['few','dense']
 
+def fixtures():
+    yield """WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4098)
+        INSERT INTO users(username) SELECT 'bench-user-'||i FROM n ORDER BY i"""
+    for owner in owners:
+        for n in sizes:
+            yield f"""INSERT INTO repositories(owner_user_id,name,disk_path)
+                SELECT id,'{owner}-{n}','/fixture/{owner}-{n}.git' FROM users
+                WHERE username='bench-user-{owners.index(owner)+1}'"""
+            if n:
+                for tbl in ['stars','watches']:
+                    cols,expression=('','') if tbl=='stars' else (',level',",CASE WHEN (u.id-a.id)%7=0 THEN 'ignoring' WHEN (u.id-a.id)%3=0 THEN 'custom' ELSE 'watching' END")
+                    yield f"""INSERT INTO {tbl}(repo_id,user_id{cols})
+                     SELECT r.id,u.id{expression} FROM repositories r JOIN users a ON a.username='bench-user-2'
+                     JOIN users u ON u.id BETWEEN a.id+1 AND a.id+{n} WHERE r.name='{owner}-{n}'"""
+    for owner in owners:
+        bound=6 if owner=='few' else 4096
+        pair=f"""FROM users a JOIN users b ON b.username='bench-user-2'
+             JOIN users u ON u.id BETWEEN b.id+1 AND b.id+{bound}
+             WHERE a.username='bench-user-{owners.index(owner)+1}'"""
+        yield f"""INSERT INTO social_pairs(lo_id,hi_id,block_lo_hi,block_hi_lo)
+                SELECT a.id,u.id,((u.id-b.id)%4<>2),TRUE {pair} AND (u.id-b.id)%2=0"""
+        yield f"""INSERT INTO block_cutoffs(owner_kind,owner_id,owner_user_id,user_id,cutoff)
+                SELECT 'user',a.id,a.id,u.id,(SELECT MAX(block_gen) FROM watches)
+                {pair} AND (u.id-b.id)%3=0"""
+    yield from config['ddl']
+    for name in ['users','repositories','stars','watches','social_pairs','organization_blocks','block_cutoffs']+(['social_pair_projections'] if postgres else []):
+        yield 'ANALYZE '+name
 
 def probe(work, url, conn):
     pg = bench.Postgres(url) if postgres else None
@@ -73,40 +82,23 @@ def probe(work, url, conn):
             for sql in fixtures():
                 run(sql)
     result['version']=version
-    n=run("SELECT count(*) FROM code_scanning_uploads")
-    assert (int(n) if postgres else n[0][0])==35000
-    for name in sorted(config['indexes'], reverse=reverse):
-        run("DROP INDEX IF EXISTS code_scanning_uploads_review")
-        keys = config['indexes'][name]
-        if keys:
-            run(f"CREATE INDEX code_scanning_uploads_review ON code_scanning_uploads({keys})")
-            size = int(run("SELECT pg_relation_size('code_scanning_uploads_review')")) if postgres else run("SELECT sum(pgsize) FROM dbstat WHERE name='code_scanning_uploads_review'")[0][0]
-            result['sizes'][name] = size
-        run("ANALYZE code_scanning_uploads")
-        if conn:
-            conn.commit()
+    n=run("SELECT COUNT(*) FROM test_denials")
+    result['denials']=int(n) if postgres else n[0][0]
+    assert result['denials']==(2048+3)*2+1365+2
+    for owner in sorted(owners,reverse=reverse):
         for label in sorted(config['queries'],reverse=reverse):
             sql=config['queries'][label]
-            recent=label=='recent'
-            for shape,(ref,commits) in variants.items():
-                if recent and shape!='typical':
-                    continue
-                if recent:
-                    expected=[[x] for x in shas[::-1][:101]]
-                else:
-                    expected=[[pull,'failed','error-1-512']]
-                    if ref==branch:
-                        expected.append([branch,'failed','error-0-512'])
-                    if commits:
-                        expected.append([merge,'failed',f"error-{3+max(map(shas.index,commits))}-8"])
-                    expected.sort()
-                item=dict(index=name, label=label, shape=shape, expected=len(expected))
+            for shape in sorted(sizes,reverse=reverse):
+                repo=run(f"SELECT id FROM repositories WHERE name='{owner}-{shape}'")
+                rid=int(repo) if postgres else repo[0][0]
+                allowed=[i for i in range(1,shape+1) if (owner=='few' and i>6) or (i%2 and i%3)]
+                expected=[[len(allowed),sum(i%7!=0 for i in allowed)]]
+                item=dict(owner=owner,label=label,shape=shape,expected=expected)
                 if postgres:
-                    types="bigint,text" if recent else "bigint,text,integer,text,text[]"
-                    argref="NULL" if ref is None else f"'{ref}'"
-                    vals=f"(1,'{merge}')" if recent else f"(1,'{head}',17,{argref},'{{{','.join(commits)}}}')"
+                    types="bigint"
+                    vals=f"({rid})"
                     stmt=f"PREPARE q({types}) AS {sql};"
-                    actual=[x.split('|') for x in run(f"{stmt} EXECUTE q{vals}").splitlines()]
+                    actual=[list(map(int,x.split('|'))) for x in run(f"{stmt} EXECUTE q{vals}").splitlines()]
                     paths=[work/f"probe-{i}" for i in range(12)]
                     batch=[stmt]
                     for path in paths:
@@ -120,9 +112,9 @@ def probe(work, url, conn):
                         assert 10<path.stat().st_size<2**20
                         plans.append(json.loads(path.read_bytes())[0])
                         path.unlink()
-                    item.update(counters=counters,plan=plans[-1],times=[[p["Planning Time"],p["Execution Time"]] for p in plans])
+                    item.update(counters=counters,plan=plans[-1]["Plan"],times=[[p["Planning Time"],p["Execution Time"]] for p in plans])
                 else:
-                    values=(1,merge) if recent else (1,head,17,ref,json.dumps(commits))
+                    values=(rid,)
                     bind={str(i+1):v for i,v in enumerate(values)}
                     actual=[list(x) for x in conn.execute(sql,bind)]
                     plan=conn.execute("EXPLAIN QUERY PLAN "+sql,bind).fetchall()
@@ -140,7 +132,7 @@ def probe(work, url, conn):
                 assert expected==actual,(label,shape,actual[:3],expected[:3])
                 item['digest']=hashlib.sha256(json.dumps(actual).encode()).hexdigest()
                 result['samples'].append(item)
-        print(name,len(result['samples']))
+        print(engine,owner,len(result['samples']))
 
 
 def main():
