@@ -152,7 +152,8 @@ class Account:
 
 
 def local_account(base, name, first, key, *, admin_secret=None):
-    opener = local_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
+    jar = CookieJar()
+    opener = local_opener(urllib.request.HTTPCookieProcessor(jar))
     password = secrets.token_hex(24)
     fields = dict(username=name, email=f"{name}@example.test", password=password,
                   confirm_password=password)
@@ -175,7 +176,9 @@ def local_account(base, name, first, key, *, admin_secret=None):
         require(classify(code, ""), "create benchmark SSH key")
         form(opener, base, "/settings?tab=keys", "/settings/keys",
              dict(name="push throughput benchmark", public_key=key.with_suffix(".pub").read_text().strip()), 303)
-    return Account(name, token, key, local=True)
+    user = Account(name, token, key, local=True)
+    user.cookies = list(jar)
+    return user
 
 
 def ports():
@@ -255,7 +258,7 @@ def serving(args, work, url, output):
                        ("DATABASE_POOL_SIZE", args.postgres_pool)):
         if value is not None:
             env[key] = str(value)
-    if not url:
+    if not url and os.environ.get("BUILD") == "writer-diagnostics":
         env["RUST_LOG"] += ",sqlite_writer_wait=debug"
     if args.count_db_io and not url:
         counter = work / "db-io.bin"
@@ -877,7 +880,7 @@ def reconcile_issues(io, api):
 
 
 class Fixture:
-    def __init__(self, args, work, base, ssh, postmaster):
+    def __init__(self, args, work, base, ssh, postmaster, account_factory=local_account, workflow=True):
         self.args = args
         self.work = work
         self.base = base
@@ -887,8 +890,8 @@ class Fixture:
         self.prefix = args.prefix or f"bench-{secrets.token_hex(5)}"
         if args.binary:
             # Keep site administration out of both measurements.
-            local_account(base, "setupbench", True, None)
-            self.accounts = [local_account(base, f"bench{i}", False,
+            account_factory(base, "setupbench", True, None)
+            self.accounts = [account_factory(base, f"bench{i}", False,
                                            work / f"key-{i}" if "ssh" in args.transport else None)
                              for i in range(args.users)]
         else:
@@ -903,14 +906,16 @@ class Fixture:
                 raise BenchError("supply only one token per benchmark user")
         for user in self.accounts:
             _, info = user.rest(base, "GET", "/user")
-            if info["login"] != user.name or info["id"] not in (2, 3, 4):
+            if info["login"] != user.name or info.get("is_admin") or info["id"] not in (2, 3, 4):
                 raise BenchError("unexpected disposable actor")
         self.source = work / "seed"
         self.source.mkdir()
         require(git("-C", self.source, "init", "-q", "-b", "main"), "init seed")
         (self.source / "payload").write_text("seed\n")
         seed_project(self.source)
-        require(git("-C", self.source, "add", "payload", "src", "docs", ".github"), "stage seed")
+        if not workflow:
+            shutil.rmtree(self.source / ".github")
+        require(git("-C", self.source, "add", "."), "stage seed")
         require(git("-C", self.source, "commit", "-qm", "Seed"), "commit seed")
         self.read_repo = self.create("read", self.accounts[0])
         # Keep the read fixture at two commits regardless of the number of pushes.

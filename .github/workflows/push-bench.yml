@@ -1,7 +1,7 @@
-name: Measure one and two replay workers with SQLite writer timing diagnostics
+name: Compare signed-in web and Git workloads on Codeyard and Gitea
 on:
   push:
-    branches: [codeyard-writer-bench]
+    branches: [codeyard-forge-bench]
 
 permissions:
   contents: read
@@ -13,12 +13,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        order: [forward, reverse]
+        order: [forward]
+        engine: [sqlite, postgres]
         first: [http, ssh]
     env:
       PG_MAJOR: "19"
       FIRST: ${{ matrix.first }}
       LAYOUT: isolated
+      ENGINE: ${{ matrix.engine }}
+      SUITE: smoke
       DB_ORDER: ${{ matrix.order }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -26,6 +29,7 @@ jobs:
           lfs: true
           persist-credentials: false
       - name: Install matching PostgreSQL server and client
+        if: matrix.engine == 'postgres'
         run: |
           set -euo pipefail
           key="$RUNNER_TEMP/pgdg.asc"
@@ -47,28 +51,38 @@ jobs:
           sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends "postgresql-$PG_MAJOR" "postgresql-client-$PG_MAJOR" "postgresql-$PG_MAJOR-jit"
           dpkg-query -W "postgresql-$PG_MAJOR" "postgresql-$PG_MAJOR-jit"
           test -s "/usr/lib/postgresql/$PG_MAJOR/lib/llvmjit.so"
-      - name: Measure pushes, reads and durable workflow admission
+      - name: Pin upstream release and browser driver
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --proto-redir '=https' -fLsS --max-time 150 --retry 2 -o "$RUNNER_TEMP/gitea" https://github.com/go-gitea/gitea/releases/download/v28.4.0/gitea-28.4.0-linux-amd64
+          echo "154e775bd6bb589fc14cd93a689d8fbc64090aaa3ec537f0e3af298b13c6d386  $RUNNER_TEMP/gitea" | sha256sum --strict -c -
+          chmod 0500 "$RUNNER_TEMP/gitea"
+          "$RUNNER_TEMP/gitea" --version
+          google-chrome --version
+          /usr/bin/python3.12 -m venv "$RUNNER_TEMP/client"
+          "$RUNNER_TEMP/client/bin/pip" install --require-hashes --only-binary=:all: -r push-bench/client/browser.txt
+          echo "$RUNNER_TEMP/client/bin" >> "$GITHUB_PATH"
+          echo "GITEA_BIN=$RUNNER_TEMP/gitea" >> "$GITHUB_ENV"
+      - name: Exercise signed-in Chrome, issues, and real Git clients
         working-directory: push-bench
         run: |
           set -euo pipefail
-          # Each database runs first on both an HTTP-first and an SSH-first host.
-          case "$DB_ORDER:$FIRST" in
-            forward:http) cases=(w1-sqlite w2-sqlite w2-postgres w1-postgres) ;;
-            reverse:http) cases=(w2-postgres w1-postgres w1-sqlite w2-sqlite) ;;
-            forward:ssh) cases=(w2-sqlite w1-sqlite w1-postgres w2-postgres) ;;
-            reverse:ssh) cases=(w1-postgres w2-postgres w2-sqlite w1-sqlite) ;;
+          case "$DB_ORDER" in
+            forward) builds=(codeyard gitea) ;;
+            reverse) builds=(gitea codeyard) ;;
+            workflows) builds=(workflows) ;;
             *) exit 2 ;;
           esac
           status=0
-          for mode in "${cases[@]}"; do
-            BUILD="${mode%-*}" ENGINE="${mode#*-}" bash run.sh || status=1
+          for name in "${builds[@]}"; do
+            BUILD="$name" bash run.sh || status=1
           done
           exit "$status"
       - name: Upload measurements
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: paired-${{ matrix.order }}-${{ matrix.first }}
+          name: paired-${{ matrix.order }}-${{ matrix.first }}-${{ matrix.engine }}
           path: push-bench/results/
           retention-days: 14
           if-no-files-found: error

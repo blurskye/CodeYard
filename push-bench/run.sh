@@ -2,11 +2,7 @@
 set -euo pipefail
 umask 077
 [[ $EUID != 0 && $ENGINE =~ ^(sqlite|postgres)$ && $LAYOUT =~ ^(isolated|branches)$ ]]
-case "$BUILD" in
-    w1) export WORKERS=1 ;;
-    w2) export WORKERS=2 ;;
-    *) exit 2 ;;
-esac
+[[ $BUILD =~ ^(codeyard|gitea|workflows)$ ]]
 assets=next
 export out="$PWD/results/$BUILD-$ENGINE"
 mkdir -p results
@@ -26,6 +22,8 @@ CY_CLIENT=$CY_SERVER
     taskset -pc $$
     free -h
     df -h /tmp
+    "$GITEA_BIN" --version
+    google-chrome --version
     git --version
     python3 --version
     cat /proc/pressure/{cpu,io}
