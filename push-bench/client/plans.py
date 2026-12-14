@@ -1,4 +1,4 @@
-"""Disposable full-schema Codeyard engagement skew diagnostic."""
+"""Disposable full-schema Codeyard publication and language read projection diagnostic."""
 from contextlib import closing
 from pathlib import Path
 import hashlib
@@ -67,11 +67,13 @@ def fixtures():
         SELECT a.id,b.id,TRUE FROM users a CROSS JOIN delta
         JOIN users b ON b.id=a.id+delta.n
         WHERE a.id>=(SELECT id FROM users WHERE username='bench-user-3')"""
+    yield """INSERT INTO branch_protection_rules(repo_id,pattern)
+        SELECT id,'main' FROM repositories WHERE name LIKE 'dense-%'"""
     # Resolve all deferred fixture work before changing indexes.
     if postgres:
         yield 'SET CONSTRAINTS ALL IMMEDIATE'
     yield from config['ddl']
-    for name in ['users','repositories','stars','watches','social_pairs','organization_blocks','block_cutoffs']+(['social_pair_projections'] if postgres else []):
+    for name in ['users','repositories','stars','watches','social_pairs','organization_blocks','block_cutoffs','git_push_user_authority','git_push_repo_authority','branch_protection_rules']+(['social_pair_projections'] if postgres else []):
         yield 'ANALYZE '+name
 
 def probe(work, url, conn):
@@ -107,12 +109,6 @@ def probe(work, url, conn):
     n=run("SELECT count(*) FROM watches WHERE level='ignoring'")
     result['ignored']=int(n) if postgres else n[0][0]
     assert result['ignored']==8192+2*sum(size//7 for size in sizes)
-    if postgres:
-        columns='owner_kind,owner_id,user_id,invalid_through,active'
-        x="SELECT "+columns+" FROM checked_denials"
-        y="SELECT "+columns+" FROM scope_denials"
-        diff=run(f"SELECT COUNT(*) FROM (({x} EXCEPT ALL {y}) UNION ALL ({y} EXCEPT ALL {x})) AS delta")
-        assert diff=='0'
     result['rows']=2060
     rows=run("SELECT count(*) FROM repositories")
     assert (int(rows) if postgres else rows[0][0])==result['rows']
@@ -121,23 +117,25 @@ def probe(work, url, conn):
     assert result['denials']==(2048+3)*2+1365+2
     v=run("SELECT id FROM users WHERE username='bench-user-3'")
     actor=int(v) if postgres else v[0][0]
+    answers={}
     for owner in sorted(owners,reverse=reverse):
         handle='BENCH-USER-'+str(owners.index(owner)+1)
         for label in sorted(config['queries'],reverse=reverse):
-            sql=config['queries'][label]
-            for shape in sorted(sizes,reverse=reverse):
+            sql,fields=config['queries'][label]
+            for shape in sorted([0,1,32,2048],reverse=reverse):
                 repo=run(f"SELECT id FROM repositories WHERE name='{owner}-{shape}'")
                 rid=int(repo) if postgres else repo[0][0]
-                allowed=[i for i in range(1,shape+1) if (owner=='few' and i>6) or (i%2 and i%3)]
-                expected=[[len(allowed),sum(i%7!=0 for i in allowed)]]
-                item=dict(owner=owner,label=label,shape=shape,expected=expected)
+                item=dict(owner=owner,label=label,shape=shape,rid=rid)
+                category=label.rsplit('-',1)[0]
+                values=(rid,) if category=='language' else (rid,actor) if label=='versions' else (rid,actor,category=='git-on')
                 if postgres:
-                    types="text,text,bigint,text,text"
-                    vals=f"('{handle}','{owner.upper()}-{shape}',{actor},'session-fixture','unused')"
+                    types=','.join(['bigint','bigint','boolean'][:len(values)])
+                    vals='('+','.join(str(v) for v in values)+')'
                     stmt=f"PREPARE q({types}) AS {sql};"
-                    selected=run(f"PREPARE confirm({types}) AS SELECT id,native_access,stars_count,watchers_count,starred,watch_level FROM ({sql}) p;EXECUTE confirm{vals}").split('|')
-                    assert selected[:2]==[str(rid),'1'] and selected[4:]==(['t','watching'] if shape else ['f','']),selected
-                    actual=[list(map(int,selected[2:4]))]
+                    projected=','.join('p.'+f for f in fields)
+                    output=run(f"PREPARE confirm({types}) AS SELECT {projected} FROM ({sql}) p;EXECUTE confirm{vals}")
+                    assert len(output.splitlines())==1
+                    actual=output.split('|')
                     paths=[work/f"probe-{i}" for i in range(12)]
                     batch=[stmt]
                     for path in paths:
@@ -156,15 +154,12 @@ def probe(work, url, conn):
                         plan={k:plan[k] for k in ['Actual Rows','Shared Hit Blocks','Shared Read Blocks']}
                     item.update(counters=counters,plan=plan,times=[[p["Planning Time"],p["Execution Time"]] for p in plans])
                 else:
-                    values=(handle,owner.upper()+'-'+str(shape),actor,'session-fixture','unused')
                     bind={str(i+1):v for i,v in enumerate(values)}
                     def fetch():
                         cursor=conn.execute(sql,bind)
                         row,=cursor.fetchmany(2)
-                        fields=dict(zip((x[0] for x in cursor.description),row,strict=True))
-                        assert fields['id']==rid and fields['native_access']==1
-                        assert (fields['starred'],fields['watch_level'])==((1,'watching') if shape else (0,None))
-                        return [[fields['stars_count'],fields['watchers_count']]]
+                        result=dict(zip((x[0] for x in cursor.description),row,strict=True))
+                        return [str(result[k]) if result[k] is not None else '' for k in fields]
                     actual=fetch()
                     plan=conn.execute("EXPLAIN QUERY PLAN "+sql,bind).fetchall()
                     progress=[]
@@ -176,9 +171,16 @@ def probe(work, url, conn):
                         start=time.perf_counter_ns()
                         rows=conn.execute(sql,bind).fetchmany(102)
                         times.append((time.perf_counter_ns()-start)/1e6)
-                        assert len(rows)==len(expected)
+                        assert len(rows)==1
                     item.update(plan=plan,steps=len(progress),times=times)
-                assert expected==actual,(label,shape,actual[:3],expected[:3])
+                assert len(actual)==len(fields)
+                if category.startswith('git-'):
+                    assert actual[7]==str(rid) and actual[11]==owner+'-'+str(shape)
+                    assert actual[-3]==('t' if postgres else '1') if (owner=='dense' and category=='git-on') else actual[-3]==('f' if postgres else '0')
+                    assert answers.setdefault((owner,shape,'versions'),actual[:4])==actual[:4]
+                if category=='language':assert actual[0]==str(rid) and actual[1]=='main'
+                assert answers.setdefault((owner,shape,category),actual)==actual
+                item['facts']=actual
                 item['digest']=hashlib.sha256(json.dumps(actual).encode()).hexdigest()
                 result['samples'].append(item)
         print(engine,owner,len(result['samples']))
