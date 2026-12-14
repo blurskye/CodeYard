@@ -1,4 +1,4 @@
-"""Disposable full-schema Codeyard notification user and default wake lane discovery diagnostic."""
+"""Disposable full-schema Codeyard latest-only dependency scheduler write-cost diagnostic."""
 from contextlib import closing
 from pathlib import Path
 import subprocess as sp
@@ -35,23 +35,13 @@ def sample(work,url,conn,mode):
                 raise ValueError("SQL diagnostic failed")
             return text.strip()
         return '|'.join(str(v) for row in conn.execute(sql).fetchmany(2) for v in row)
-    def tx(statements,refuse=False):
-        message="Notification backlog is full, retry later"
+    def tx(statements):
         if postgres:
-            sql="BEGIN;\n"+";\n".join(statements)+";\nCOMMIT"
-            if not refuse:
-                run(sql)
-                return
-            code,text=pg.query(script="SET statement_timeout='30s';\n"+sql+";\n",timeout=45)
-            assert code and "55000: "+message in text and 'notification_backlog_full' in text, (code,text[-500:])
+            run("BEGIN;\n"+";\n".join(statements)+";\nCOMMIT")
         else:
-            try:
-                with conn:
-                    conn.execute('BEGIN IMMEDIATE')
-                    for s in statements:conn.execute(s)
-            except sqlite3.IntegrityError as error:
-                assert refuse and error.sqlite_errorcode==1811 and str(error)==message,str(error)
-            else:assert not refuse
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                for stmt in statements:conn.execute(stmt)
     if postgres:
         version=run("SELECT current_setting('server_version_num'),current_setting('fsync'),"
                     "current_setting('synchronous_commit'),current_setting('full_page_writes'),"
@@ -69,118 +59,170 @@ def sample(work,url,conn,mode):
         "INSERT INTO post_receive_repo_capacity(repo_id,pending) SELECT id,0 FROM repositories"])
     assert run("SELECT count(*),min(id),max(id) FROM repositories")=="64|1|64"
     tx(config[engine])
-    if mode=='split':tx(config[engine+'_split'])
-    if not postgres:assert conn.execute("PRAGMA foreign_key_check").fetchone() is None
-    values=dict(mode=mode,version=version,probes=[],checks=[])
-    def measure(label,n,tips,head):
-        tx(['ANALYZE notification_fanout','ANALYZE post_receive_pushes'])
-        state=run("""SELECT count(*) FILTER (WHERE event_kind IS DISTINCT FROM 'dependency_tip'),
-            count(*) FILTER (WHERE event_kind='dependency_tip'),count(DISTINCT gate_push_id)
-            FROM notification_fanout WHERE state='pending'""")
-        assert state==f"{n}|{tips}|{tips}",state
-        values['checks'].append([label,state])
-        queries=['users','tips']+(['mixed'] if mode=='shared' else [])
-        if reverse:queries.reverse()
-        for lane in queries:
-            query=config[engine+'_'+lane]
-            def read():
-                if postgres:
-                    rows=run(query)
-                    return [r.split('|')[0] for r in rows.splitlines()]
-                return [row[0] for row in conn.execute(query).fetchmany(2)]
-            eligible=lane if lane!='mixed' else head
-            amount=n if eligible=='users' else (0 if label=="tips_deferred" else tips)
-            expected=min(16 if postgres else 1,amount)
-            got=read()
-            assert len(got)==len(set(got))==expected and all(k.startswith('fill:' if eligible=='users' else 'dependency_tip:') for k in got),(label,lane,got)
-            times=[]
+    # Compare the transient scheduler only. No user row changes or worker
+    # effects. The receipt, tip and lease must still agree at every step.
+    tx(config[engine+'_split'])
+    native=mode=='fanout'
+    inline=mode=='inline'
+    table='notification_fanout' if native else ('repository_default_tips' if inline else 'tip_work')
+    if not native:
+        tx(['DROP TRIGGER supersede_dependency_tip'+(' ON repository_default_tips' if postgres else '')])
+        cols=['wake_gate TEXT REFERENCES post_receive_pushes(id) ON DELETE RESTRICT',
+              'wake_due BIGINT CHECK(wake_due>=0)',
+              'wake_token TEXT CHECK(length(wake_token)=36)',
+              'wake_attempts BIGINT NOT NULL DEFAULT 0 CHECK(wake_attempts>=0)']
+        if inline:
+            tx(['ALTER TABLE repository_default_tips ADD COLUMN '+c for c in cols])
+        else:
+            tx(["CREATE TABLE tip_work(repo_id "+("BIGINT" if postgres else "INTEGER")+
+                " PRIMARY KEY REFERENCES repositories(id) ON DELETE CASCADE,push_sequence BIGINT NOT NULL CHECK(push_sequence>0),"+
+                ','.join(cols)+")"])
             if postgres:
-                path=work/'probes'
-                assert re.fullmatch(r"[/a-zA-Z0-9._-]+",str(path))
-                run(f"\\o {path}\n"+("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+query+";\n")*12+"\\o\nSELECT 1")
-                assert 0<path.stat().st_size<2<<20
-                text=path.read_text()
-                path.unlink()
-                dec=json.JSONDecoder()
-                offset=0
-                for i in range(12):
-                    while offset<len(text) and text[offset].isspace():offset+=1
-                    data,offset=dec.raw_decode(text,offset)
-                    plan,=data
-                    root=plan['Plan']
-                    assert root['Actual Rows']==expected
-                    times.append([plan['Planning Time'],plan['Execution Time'],root['Shared Hit Blocks'],root['Shared Read Blocks']])
-                assert not text[offset:].strip()
-            else:
-                calls=0
-                def count():
-                    nonlocal calls
-                    calls+=1
-                    return 0
-                conn.set_progress_handler(count,100)
-                assert read()==got
-                conn.set_progress_handler(None,0)
-                plan=dict(callbacks=calls,plan=list(conn.execute('EXPLAIN QUERY PLAN '+query)))
-                for _ in range(40):
-                    start=time.perf_counter_ns()
-                    rows=read()
-                    times.append([(time.perf_counter_ns()-start)/1e6])
-                    assert rows==got
-            assert read()==got
-            values['probes'].append([label,lane,got,times,plan])
-    measure('empty',0,0,'users')
-    for start in range(0,10000,500):
-        tx([f"""WITH RECURSIVE n(i) AS (SELECT {start+1} UNION ALL SELECT i+1 FROM n WHERE i<{start+500})
-          INSERT INTO notification_fanout(occurrence,repo_id,subject_kind,subject_id,ready_at)
-          SELECT 'fill:'||i,1+i%64,'repository',1+i%64,0 FROM n ORDER BY i"""])
-    measure('users_only',10000,0,'users')
-    # Stage 64 independent accepted default ref updates, one per repo.
-    # The queue reservation is synthetic. Retain each gate and its pinned tip.
-    now="'2026-08-01T10:00:00.000000Z'"
-    tip='a'*40
-    refs=json.dumps([dict(reference='refs/heads/main',old='0'*40,new=tip)],separators=(',',':'))
-    statements=[]
-    for repo in range(1,65):
-        job=f'10000000-0001-4000-8000-{repo:012d}'
-        context=json.dumps(dict(version=1,repo_id=repo,updates=json.loads(refs),required_objects=[tip]),separators=(',',':'))
-        charge=len(refs)+len(context)
-        statements.extend([
-            f"UPDATE repositories SET post_receive_sequence=1,contribution_version=contribution_version+1 WHERE id={repo}",
-            f"""INSERT INTO post_receive_pushes(id,repo_id,actor_id,quorum,sequence,context,reserved_bytes,accepted_limit,
-                created_at,next_attempt_at,state,native_receive)
-                SELECT '{job}',id,owner_user_id,FALSE,1,'{context}',{charge},{len(refs)},{now},{now},'staged',TRUE FROM repositories WHERE id={repo}""",
-            f"UPDATE post_receive_repo_capacity SET pending=pending+1 WHERE repo_id={repo}",
-            f"UPDATE post_receive_push_capacity SET pending=pending+1,bytes=bytes+{charge} WHERE id=1",
-            f"UPDATE post_receive_pushes SET state='ready',accepted='{refs}',accepted_at={now} WHERE id='{job}' AND state='staged'",
-            f"INSERT INTO repository_ref_tips(repo_id,ref,ref_lifetime,sha,generation) VALUES({repo},'refs/heads/main',1,'{tip}',1)",
-            config['project'].replace('$1',str(repo)).replace('$2','1').replace('$3',"'main'").replace('$4','FALSE'),
-            config[engine+'_notice'].replace('$1',f"'{job}'").replace('$2',str(repo)).replace('$3','1')])
-    tx(statements)
-    assert run("""SELECT count(*) FROM notification_fanout f JOIN post_receive_pushes p
-       ON p.id=f.gate_push_id AND p.repo_id=f.repo_id AND p.sequence=f.subject_generation
-       JOIN repository_default_tips d ON d.repo_id=p.repo_id AND d.push_sequence=p.sequence
-       JOIN post_receive_object_pins x ON x.repo_id=p.repo_id AND x.sequence=p.sequence AND x.oid=d.sha
-       WHERE f.ready_at>0 AND p.state='ready' AND p.accepted_at IS NOT NULL""")=='64'
-    # Confirm DB timestamps above, then give each lane a common deterministic
-    # deadline. The tie-break test now has an exact order on both engines.
-    tx(["UPDATE notification_fanout SET ready_at=1 WHERE event_kind='dependency_tip'"])
-    measure('users_first',10000,64,'users')
-    tx(["UPDATE notification_fanout SET ready_at=CASE WHEN event_kind='dependency_tip' THEN 0 ELSE 1 END"])
-    measure('tips_first',10000,64,'tips')
-    tx(["UPDATE notification_fanout SET ready_at=4102444800000 WHERE event_kind='dependency_tip'"])
-    measure('tips_deferred',10000,64,'users')
-    tx(["UPDATE notification_fanout SET ready_at=0 WHERE event_kind='dependency_tip'",
-        "UPDATE notification_fanout SET state='done' WHERE event_kind IS NULL"])
-    measure('tips_only',0,64,'tips')
-    if not postgres:assert conn.execute("PRAGMA foreign_key_check").fetchone() is None
-    result['samples'].append(values)
-    print(mode,'complete')
+                tx(["CREATE TRIGGER tip_work_move_guard BEFORE INSERT OR UPDATE OR DELETE ON tip_work FOR EACH ROW EXECUTE FUNCTION account_move_guard('repo_id:r')"])
+        tx([f'CREATE INDEX tip_work_due ON {table}(wake_due,repo_id) WHERE wake_due IS NOT NULL',
+            f'CREATE INDEX tip_work_gate ON {table}(wake_gate) WHERE wake_gate IS NOT NULL'])
+    if not postgres:
+        assert run('PRAGMA wal_autocheckpoint=0')=='0'
+        wal=work/'state'/'gitserv.db-wal'
+        page=int(run('PRAGMA page_size'))
+    clock=("CAST(EXTRACT(EPOCH FROM statement_timestamp())*1000 AS BIGINT)" if postgres else
+           "CAST((julianday('now')-2440587.5)*86400000 AS INTEGER)")
+    project=config['project']
+    if inline:
+        gate="t.sha IS NOT NULL AND NOT r.is_stub AND NOT r.is_gist"
+        project=project.replace('ref_lifetime,generation)','ref_lifetime,generation,wake_gate,wake_due)').replace(
+            't.ref_lifetime,t.generation\n',f't.ref_lifetime,t.generation,CASE WHEN {gate} THEN $5 END,CASE WHEN {gate} THEN {clock} END\n').replace(
+            'generation=excluded.generation\n', 'generation=excluded.generation,wake_gate=excluded.wake_gate,wake_due=excluded.wake_due,wake_token=NULL,wake_attempts=0\n')
+        assert '$5' in project and 'wake_gate=excluded' in project
+    def bind(q,*vals):
+        for i,v in enumerate(vals,1):q=q.replace('$'+str(i),str(v))
+        assert '$' not in q
+        return q
+    gate='gate_push_id' if native else 'wake_gate'
+    seq='subject_generation' if native else 'push_sequence'
+    token='lease_token' if native else 'wake_token'
+    due='ready_at' if native else 'wake_due'
+    attempts='attempts' if native else 'wake_attempts'
+    active="state='pending' AND event_kind='dependency_tip'" if native else "wake_due IS NOT NULL"
+    valid=f"""EXISTS(SELECT 1 FROM post_receive_pushes p WHERE p.id={table}.{gate}
+               AND p.repo_id={table}.repo_id AND p.sequence={table}.{seq}
+               AND p.state IN ('ready','profiles','done','dead') AND p.accepted_at IS NOT NULL
+               AND (substr(p.accepted,1,1)='[' OR (p.state='done' AND p.accepted='0')))"""
+    def job(i,n):return f"'10000000-0001-4000-8000-{n:06d}{i:06d}'"
+    def sha(n):return f'{n:040x}'
+    def lease(n):return f"'00000000-0000-4000-8000-{n:012d}'"
+    def seed(i,n):
+        refs=json.dumps([dict(reference='refs/heads/main',old=sha(n-1),new=sha(n))],separators=(',',':'))
+        context=json.dumps(dict(version=1,repo_id=i,updates=json.loads(refs),required_objects=[sha(n)]),separators=(',',':'))
+        charge=len(context)+len(refs)
+        return [f"UPDATE repositories SET post_receive_sequence={n},contribution_version=contribution_version+1 WHERE id={i}",
+                f"""INSERT INTO post_receive_pushes(id,repo_id,actor_id,quorum,sequence,context,reserved_bytes,accepted_limit,
+                   created_at,next_attempt_at,state,native_receive)
+                   SELECT {job(i,n)},id,owner_user_id,FALSE,{n},'{context}',{charge},{len(refs)},
+                   '2026-08-01T10:00:00.000000Z','2026-08-01T10:00:00.000000Z','staged',TRUE FROM repositories WHERE id={i}""",
+                f"UPDATE post_receive_repo_capacity SET pending=pending+1 WHERE repo_id={i}",
+                f"UPDATE post_receive_push_capacity SET pending=pending+1,bytes=bytes+{charge} WHERE id=1",
+                f"UPDATE post_receive_pushes SET state='ready',accepted='{refs}',accepted_at=created_at WHERE id={job(i,n)} AND state='staged'"]
+    def seal(i,n):
+        q=[f"""INSERT INTO repository_ref_tips(repo_id,ref,ref_lifetime,sha,generation)
+                 VALUES({i},'refs/heads/main',1,'{sha(n)}',{n}) ON CONFLICT(repo_id,ref)
+                 DO UPDATE SET generation=excluded.generation,sha=excluded.sha
+                 WHERE repository_ref_tips.generation<excluded.generation""",
+           bind(project,i,n,"'main'",'FALSE',job(i,n))]
+        if native:q.append(bind(config[engine+'_notice'],job(i,n),i,n))
+        elif not inline:
+            q.append(f"""INSERT INTO tip_work(repo_id,push_sequence,wake_gate,wake_due)
+                SELECT r.id,d.push_sequence,{job(i,n)},{clock} FROM repository_default_tips d JOIN repositories r ON r.id=d.repo_id
+                WHERE r.id={i} AND d.push_sequence={n} AND d.sha IS NOT NULL AND NOT r.is_stub AND NOT r.is_gist
+                ON CONFLICT(repo_id) DO UPDATE SET push_sequence=excluded.push_sequence,wake_gate=excluded.wake_gate,
+                  wake_due=excluded.wake_due,wake_token=NULL,wake_attempts=0 WHERE tip_work.push_sequence<excluded.push_sequence""")
+        return q
+    def key(i,n):
+        return (f"occurrence='dependency_tip:{i}:{n}' AND " if native else '')+f"repo_id={i} AND {seq}={n} AND {active}"
+    def claim(i,n):
+        return [f"""UPDATE {table} SET {token}={lease(n)},{attempts}={attempts}+1,{due}={clock}+60000
+             WHERE {key(i,n)} AND {due}<={clock} AND {valid}"""]
+    def finish(i,n,old=None):
+        done="state='done',lease_token=NULL" if native else "wake_gate=NULL,wake_token=NULL,wake_due=NULL,wake_attempts=0"
+        return [f"UPDATE {table} SET {done} WHERE {key(i,n)} AND {token}={lease(old or n)}"]
+    def state(n,expected):
+        v=run(f"""SELECT count(*),coalesce(sum({attempts}),0),count({token}),count(DISTINCT {gate})
+                 FROM {table} WHERE {active}""")
+        count=0 if expected=='clear' else 64
+        claimed=64 if expected=='leased' else 0
+        assert v==f'{count}|{claimed}|{claimed}|{count}',(n,expected,v)
+        match=run(f"""SELECT count(*) FROM {table} WHERE {active} AND {seq}={n}
+            AND {due}>0 AND {valid} AND EXISTS(SELECT 1 FROM repository_default_tips d
+            WHERE d.repo_id={table}.repo_id AND d.push_sequence={table}.{seq} AND d.sha='{sha(n)}')""")
+        assert int(match)==count
+        return [n,expected,v,int(match)]
+    def measure(batch):
+        if postgres:
+            sql="SELECT pg_current_wal_insert_lsn(),clock_timestamp() \\gset\n"
+            sql+=''.join('BEGIN;\n'+';\n'.join(q)+';\nCOMMIT;\n' for q in batch)
+            sql+="SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(),:'pg_current_wal_insert_lsn'),extract(epoch FROM clock_timestamp()-:'clock_timestamp'::timestamptz)*1000"
+            raw=run(sql).split('|')
+            amount,elapsed=int(raw[0]),float(raw[1])
+        else:
+            assert run('PRAGMA wal_checkpoint(TRUNCATE)')=='0|0|0'
+            start=time.perf_counter_ns()
+            for q in batch:tx(q)
+            elapsed=(time.perf_counter_ns()-start)/1e6
+            amount=wal.stat().st_size-32
+            assert amount%(page+24)==0
+        assert amount>0 and 0<elapsed<90000
+        return [amount,elapsed,len(batch)]
+    def rollback(q):
+        if postgres:run("BEGIN;\n"+";\n".join(q)+";\nROLLBACK")
+        else:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                for stmt in q:conn.execute(stmt)
+            finally:conn.rollback()
+    def storage():
+        names=['notification_fanout','repository_default_tips']+(['tip_work'] if mode=='side' else [])
+        if postgres:return sum(int(run(f"SELECT pg_total_relation_size('{name}')")) for name in names)
+        return sum(int(run(f"""SELECT coalesce(sum(pgsize),0) FROM dbstat
+             WHERE name IN (SELECT name FROM sqlite_schema WHERE tbl_name='{name}')""")) for name in names)
+    rows=range(1,65)
+    evidence=dict(mode=mode,version=version,rounds=[])
+    for n in range(1,17):
+        # Prebook each gate and its pin; only the ref projection and scheduling
+        # writes, not admission, delivery or the scan itself, are timed below.
+        tx([stmt for i in rows for stmt in seed(i,n)])
+        if n==2:
+            rollback(seal(1,n))
+            assert state(1,'leased')[3]==64
+        stages=[]
+        for name,operation,expect in [('arm',seal,'armed'),('claim',claim,'leased'),('finish',finish,'clear')]:
+            if n<=8 and name=='finish':continue
+            metrics=measure([operation(i,n) for i in rows])
+            stages.append([name,metrics,state(n,expect)])
+            if name=='claim' and n==2:
+                tx(finish(1,1)+finish(1,2,1))
+                assert state(2,'leased')[3]==64
+        total=64*n
+        assert int(run(f"SELECT count(*) FROM repository_default_tips WHERE push_sequence={n} AND sha='{sha(n)}'"))==64
+        inventory=run("""SELECT count(*),sum(reserved_bytes),(SELECT count(*) FROM post_receive_object_pins),
+            (SELECT sum(pending) FROM post_receive_push_capacity),(SELECT sum(bytes) FROM post_receive_push_capacity),
+            (SELECT sum(pending) FROM post_receive_repo_capacity) FROM post_receive_pushes WHERE state='ready'""")
+        a,b,c,d,e,f=map(int,inventory.split('|'))
+        assert a==c==d==f==total and 0<b==e
+        history=run("""SELECT count(*),count(*) FILTER (WHERE state='superseded'),count(*) FILTER (WHERE state='done')
+            FROM notification_fanout WHERE event_kind='dependency_tip'""")
+        assert history==(f'{total}|{64*min(n-1,8)}|{64*max(0,n-8)}' if native else '0|0|0')
+        assert int(run(f"SELECT count(*) FROM {table}"))==(total if native else 64)
+        evidence['rounds'].append([n,stages,inventory,history,storage()])
+    if not postgres:assert conn.execute('PRAGMA foreign_key_check').fetchone() is None
+    result['samples'].append(evidence)
+    print(mode,'completed',total,'projections')
+
 
 def main():
     args=bench.parse_args()
     pg=os.environ.get("GITSERV_TEST_DATABASE_URL")
     assert bool(pg)==postgres and args.binary and not args.url
-    modes=['shared','split']
+    modes=['fanout','side','inline']
     for mode in (reversed(modes) if reverse else modes):
         print('start',mode)
         with tempfile.TemporaryDirectory() as temp, bench.disposable_database(pg) as url:
