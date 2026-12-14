@@ -30,6 +30,8 @@ owners=['few','dense']
 def fixtures():
     yield """WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4098)
         INSERT INTO users(username) SELECT 'bench-user-'||i FROM n ORDER BY i"""
+    yield """INSERT INTO sessions(id,user_id,expires_at)
+        SELECT 'session-fixture',id,'2099-01-01T00:00:00.000000Z' FROM users WHERE username='bench-user-3'"""
     for owner in owners:
         for n in sizes:
             yield f"""INSERT INTO repositories(owner_user_id,name,disk_path)
@@ -51,6 +53,9 @@ def fixtures():
         yield f"""INSERT INTO block_cutoffs(owner_kind,owner_id,owner_user_id,user_id,cutoff)
                 SELECT 'user',a.id,a.id,u.id,(SELECT MAX(block_gen) FROM watches)
                 {pair} AND (u.id-b.id)%3=0"""
+    yield """WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2048)
+        INSERT INTO repositories(owner_user_id,name,disk_path)
+        SELECT u.id,'other-'||i,'/other-'||i||'.git' FROM n JOIN users u ON u.username='bench-user-1'"""
     # Resolve all deferred fixture work before changing indexes.
     if postgres:
         yield 'SET CONSTRAINTS ALL IMMEDIATE'
@@ -85,10 +90,16 @@ def probe(work, url, conn):
             for sql in fixtures():
                 run(sql)
     result['version']=version
-    n=run("SELECT COUNT(*) FROM test_denials")
+    result['rows']=2060
+    rows=run("SELECT count(*) FROM repositories")
+    assert (int(rows) if postgres else rows[0][0])==result['rows']
+    n=run("SELECT COUNT(*) FROM scope_denials")
     result['denials']=int(n) if postgres else n[0][0]
     assert result['denials']==(2048+3)*2+1365+2
+    v=run("SELECT id FROM users WHERE username='bench-user-3'")
+    actor=int(v) if postgres else v[0][0]
     for owner in sorted(owners,reverse=reverse):
+        handle='BENCH-USER-'+str(owners.index(owner)+1)
         for label in sorted(config['queries'],reverse=reverse):
             sql=config['queries'][label]
             for shape in sorted(sizes,reverse=reverse):
@@ -98,10 +109,12 @@ def probe(work, url, conn):
                 expected=[[len(allowed),sum(i%7!=0 for i in allowed)]]
                 item=dict(owner=owner,label=label,shape=shape,expected=expected)
                 if postgres:
-                    types="bigint"
-                    vals=f"({rid})"
+                    types="text,text,bigint,text,text"
+                    vals=f"('{handle}','{owner.upper()}-{shape}',{actor},'session-fixture','unused')"
                     stmt=f"PREPARE q({types}) AS {sql};"
-                    actual=[list(map(int,x.split('|'))) for x in run(f"{stmt} EXECUTE q{vals}").splitlines()]
+                    selected=run(f"PREPARE confirm({types}) AS SELECT id,native_access,stars_count,watchers_count,starred,watch_level FROM ({sql}) p;EXECUTE confirm{vals}").split('|')
+                    assert selected[:2]==[str(rid),'1'] and selected[4:]==(['t','watching'] if shape else ['f','']),selected
+                    actual=[list(map(int,selected[2:4]))]
                     paths=[work/f"probe-{i}" for i in range(12)]
                     batch=[stmt]
                     for path in paths:
@@ -112,18 +125,28 @@ def probe(work, url, conn):
                     assert sum(counters)==12
                     plans=[]
                     for path in paths:
-                        assert 10<path.stat().st_size<2**20
+                        assert 10<path.stat().st_size<2**21
                         plans.append(json.loads(path.read_bytes())[0])
                         path.unlink()
-                    item.update(counters=counters,plan=plans[-1]["Plan"],times=[[p["Planning Time"],p["Execution Time"]] for p in plans])
+                    plan=plans[-1]["Plan"]
+                    if owner!='dense' or shape not in [1,2048]:
+                        plan={k:plan[k] for k in ['Actual Rows','Shared Hit Blocks','Shared Read Blocks']}
+                    item.update(counters=counters,plan=plan,times=[[p["Planning Time"],p["Execution Time"]] for p in plans])
                 else:
-                    values=(rid,)
+                    values=(handle,owner.upper()+'-'+str(shape),actor,'session-fixture','unused')
                     bind={str(i+1):v for i,v in enumerate(values)}
-                    actual=[list(x) for x in conn.execute(sql,bind)]
+                    def fetch():
+                        cursor=conn.execute(sql,bind)
+                        row,=cursor.fetchmany(2)
+                        fields=dict(zip((x[0] for x in cursor.description),row,strict=True))
+                        assert fields['id']==rid and fields['native_access']==1
+                        assert (fields['starred'],fields['watch_level'])==((1,'watching') if shape else (0,None))
+                        return [[fields['stars_count'],fields['watchers_count']]]
+                    actual=fetch()
                     plan=conn.execute("EXPLAIN QUERY PLAN "+sql,bind).fetchall()
                     progress=[]
                     conn.set_progress_handler(lambda:progress.append(1),100)
-                    assert [list(x) for x in conn.execute(sql,bind)]==actual
+                    assert fetch()==actual
                     conn.set_progress_handler(None,0)
                     times=[]
                     for _ in range(20):
