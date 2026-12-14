@@ -153,7 +153,7 @@ class Account:
         return env
 
 
-def process_stats(root):
+def process_stats(root, expected_mask=None):
     """Root + current descendants: own and waited-child CPU ticks, resident pages."""
     todo = [root]
     visited = set()
@@ -167,6 +167,8 @@ def process_stats(root):
         try:
             stat = (folder / "stat").read_text().rsplit(")", 1)[1].split()
             process = int(stat[11]) + int(stat[12])
+            if expected_mask is not None and sorted(os.sched_getaffinity(pid)) != expected_mask:
+                raise BenchError("service descendant placement changed")
             if pid == root:
                 own = process
             ticks += process + int(stat[13]) + int(stat[14])
@@ -333,6 +335,56 @@ def cgroup_psi(kind):
     except OSError:
         return None
 
+def pg_clock(root, servers):
+    """Procfs estimate. A process reaped during the walk can disappear from
+    both totals. Require a stable, direct-child postmaster tree and waited
+    counter. Record even failed brackets; never repair a negative delta."""
+    def stat(pid):
+        s = read_limited(f"/proc/{pid}/stat").rsplit(")", 1)[1].split()
+        return int(s[1]), int(s[19]), int(s[11])+int(s[12]), int(s[13])+int(s[14])
+
+    def members(pid):
+        children = read_limited(f"/proc/{pid}/task/{pid}/children").split()
+        if len(children) > 1024:
+            raise BenchError("too many postmaster children")
+        return tuple(sorted(map(int, children)))
+
+    started = time.monotonic()
+    attempts = []
+    for _ in range(2):
+        begin = time.monotonic()
+        parent, birth, own, waited = stat(root)
+        first = members(root)
+        valid = len(first) == len(set(first))
+        ticks = own + waited
+        outcome = "changed"
+        try:
+            for pid in first:
+                ppid, _, self_ticks, child_ticks = stat(pid)
+                if ppid != root or members(pid):
+                    valid = False
+                    break
+                if sorted(os.sched_getaffinity(pid)) != servers:
+                    raise BenchError("database descendant placement changed")
+                ticks += self_ticks + child_ticks
+            last = members(root)
+            p2, b2, _, w2 = stat(root)
+            if valid and first == last and (parent, birth, waited) == (p2, b2, w2):
+                outcome = "stable"
+        except (FileNotFoundError, ProcessLookupError):
+            outcome = "vanished"
+        end = time.monotonic()
+        attempts.append([begin, end, outcome])
+        if outcome == "stable" or end - started >= .025:
+            break
+    if outcome != "stable":
+        # Retain an unqualified estimate for diagnostics only.
+        ticks = process_stats(root, servers)[0]
+    return ticks, dict(source="procfs_estimate", unit="ticks", pid=root,
+                       start=birth, attempts=attempts)
+
+
+
 def observe(pid, pg):
     t=time.monotonic()
     servers=cpu_mask('CY_SERVER')
@@ -356,10 +408,15 @@ def observe(pid, pg):
             cpus[int(name[3:])]=list(map(int,v[:8]))
     if set(cpus)!=set(range(os.cpu_count())):
         raise BenchError('incomplete CPU clock')
-    ticks=[process_stats(k)[0] for k in (*pid,pg)]
+    stats=[process_stats(k,servers) for k in pid]
+    pg_ticks, pg_receipt = pg_clock(pg,servers)
+    stats.append((pg_ticks,0,0))
+    ticks=[v[0] for v in stats]
+    own=sum(v[2] for v in stats[:-1])
+    pages=sum(v[1] for v in stats[:-1])
     service=sum(ticks)
     usage=os.times()
-    return dict(t=t,cpu=cpus,service=service,ticks=ticks,
+    return dict(t=t,cpu=cpus,service=service,ticks=ticks,own=own,pages=pages,pg_clock=pg_receipt,
                 client=usage.user+usage.system+usage.children_user+usage.children_system,
                 io=psi('io'),run=psi('cpu'),
                 io_cgroup=cgroup_psi('io'),run_cgroup=cgroup_psi('cpu'),
@@ -389,7 +446,8 @@ untyped_session_error
 """.split())
 MAX_LOG_BYTES = 32 << 20
 MAX_LOG_LINE = 65536
-MAX_QUEUE_SAMPLES = 512
+# Two independent 90 s waits at 250 ms per retry, plus twelve window probes.
+MAX_QUEUE_SAMPLES = 2 * (1 + 90 * 4) + 12
 READY_DEADLINE = 60
 READY_BACKOFF = 0.1
 READY_TIMEOUT = 2
@@ -421,8 +479,23 @@ def totals(homes):
 # A single snapshot per home: the four coarse counters and lane totals refer
 # to the same rows. No names, refs, job IDs, arbitrary error text or SQL payload.
 # Only classify the local ready lane. Settlement uses a different candidate scan.
+# Every fixture has seeded its default branch before the first probe.
+# In addition to the worker's version test, require the sealed default tip.
 LANE_SQL = """
-WITH work AS MATERIALIZED (
+WITH local_state AS MATERIALIZED (
+    SELECT d.repo_id IS NOT NULL AS dirty,
+           s.repo_id IS NULL OR s.branch<>r.default_branch
+             OR s.contribution_version<>r.contribution_version
+             OR s.write_version<>r.write_version
+             OR t.sha IS NULL OR t.branch<>r.default_branch
+             OR s.tip IS DISTINCT FROM t.sha AS stale
+    FROM repositories r
+    LEFT JOIN repository_default_tips t ON t.repo_id=r.id
+    LEFT JOIN search_snapshots s ON s.repo_id=r.id
+    LEFT JOIN search_dirty d ON d.repo_id=r.id
+    WHERE NOT r.is_stub AND NOT r.is_gist
+    LIMIT 2049
+), work AS MATERIALIZED (
     SELECT repo_id, sequence, state, created_at, attempts,
            substr(id,1,13)='search-index:' AS search,
            state='dead' AND accepted IS NULL AS unresolved,
@@ -463,7 +536,10 @@ SELECT count(*) FILTER (WHERE state<>'dead'),
        coalesce(max(attempts) FILTER (WHERE indexing),0),
        coalesce(max(attempts) FILTER (WHERE state='profiles'),0),
        count(*) FILTER (WHERE state='profiles' AND delayed),
-       count(*) FILTER (WHERE state='profiles' AND leased)
+       count(*) FILTER (WHERE state='profiles' AND leased),
+       (SELECT count(*) FROM local_state),
+       (SELECT count(*) FROM local_state WHERE dirty),
+       (SELECT count(*) FROM local_state WHERE stale)
 FROM lanes
 """
 
@@ -474,12 +550,12 @@ def lane_sample(pg):
             code, line = pg.query("SET statement_timeout='5s'", LANE_SQL, timeout=8)
         except subprocess.TimeoutExpired:
             code, line = None, ""
-        if code == 0 and re.fullmatch(r"\d+\|-?\d+(?:\|\d+){21}", line.strip()):
+        if code == 0 and re.fullmatch(r"\d+\|-?\d+(?:\|\d+){24}", line.strip()):
             data = list(map(int, line.strip().split("|")))
-            if data[0] + data[2] > 2048:
+            if data[0] + data[2] > 2048 or data[-3] > 2048:
                 raise BenchError("queue diagnostic limit")
             data[1] = max(0, data[1]) / 1000
-            return data[:4], data[4:]
+            return data[:4], data[4:-3], data[-3:]
         if attempt < 2:
             time.sleep(0.25 * (attempt + 1))
     raise BenchError("queue diagnostic unavailable")
@@ -490,12 +566,19 @@ class BothQueues:
         self.db = db
         self.series = []
         self.lanes = []
+        self.index_states = []
+
+    def unfinished(self):
+        # Keep this separate from queue depth. A search hint may name a
+        # leased row or may be waiting for readmission without any row.
+        return any(dirty or stale for _, dirty, stale in self.index_states[-1])
 
     def pending(self):
         assert len(self.series) < MAX_QUEUE_SAMPLES
-        pair, details = zip(*(lane_sample(self.db[k]) for k in HOMES), strict=True)
+        pair, details, snapshots = zip(*(lane_sample(self.db[k]) for k in HOMES), strict=True)
         self.series.append([time.monotonic(), pair])
         self.lanes.append(details)
+        self.index_states.append(snapshots)
         return totals(pair)
 
 
@@ -721,10 +804,11 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
     tick_hz, page_size = os.sysconf("SC_CLK_TCK"), os.sysconf("SC_PAGE_SIZE")
     baseline = {}
 
+    def boundary(s):
+        return sum(s["ticks"][:-1]), s["pages"], s["own"], s["ticks"][-1]
+
     def open_window():
         nonlocal started, deadline
-        baseline["service"] = proc_tree(pid)
-        baseline["pg"] = proc_tree(fixture.postmaster)[0]
         baseline["first"] = observe(pid, fixture.postmaster)
         baseline["logs"] = [p.stat().st_size if p.is_file() else 0
                             for p in fixture.logs]
@@ -801,10 +885,10 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
     load = os.getloadavg()
     initial_limit = time.monotonic() + args.timeout
     initial = io.pending()
-    while initial[0] and not initial[2] and time.monotonic() < initial_limit:
+    while (initial[0] or io.unfinished()) and not initial[2] and time.monotonic() < initial_limit:
         time.sleep(0.25)
         initial = io.pending()
-    if initial != (0, 0, 0):
+    if initial != (0, 0, 0) or io.unfinished():
         raise BenchError("fixture queue not empty")
     dead_before = initial[2]
     queue_series = []
@@ -827,8 +911,7 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
                 sampler.start()
             barrier.wait(timeout=30)
             samples.append(baseline["first"])
-            ticks, pages, own = baseline["service"]
-            pg_start = baseline["pg"]
+            ticks, pages, own, pg_start = boundary(samples[0])
             rss_peak = max(rss_peak, pages * page_size)
             if args.seconds == 60:
                 for mark in range(5, 60, 5):
@@ -838,9 +921,8 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
             wait_until(deadline)
             # Measure the lag before touching /proc or the queue.
             boundary_lag = time.monotonic() - deadline
-            window, _, window_own = proc_tree(pid)
-            window_pg = proc_tree(fixture.postmaster)[0] if fixture.postmaster else None
             samples.append(observe(pid, fixture.postmaster))
+            window, _, window_own, window_pg = boundary(samples[-1])
             queue_point()
             results = [p.result() for p in pending]
         finally:
@@ -849,21 +931,22 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
             if sampler and sampler.ident is not None:
                 sampler.join()
         after = time.monotonic()
-        active, _, active_own = proc_tree(pid)
-        active_pg = proc_tree(fixture.postmaster)[0] if fixture.postmaster else None
+        pre_drain = observe(pid, fixture.postmaster)
+        active, _, active_own, active_pg = boundary(pre_drain)
         drain_elapsed = 0
         queue_at_end = queue_final = None
         if args.drain_queue:
             queue_at_end = queue_final = io.pending()
             drain_deadline = after + args.timeout
-            while queue_final[0] and time.monotonic() < drain_deadline:
+            drain_begin_sample = len(io.series) - 1
+            while (queue_final[0] or io.unfinished()) and time.monotonic() < drain_deadline:
                 time.sleep(0.25)
                 queue_final = io.pending()
-            drain_elapsed = time.monotonic() - after
+            # Close at the timestamp of the final two-home result.
+            drain_elapsed = io.series[-1][0] - after
         samples.append(observe(pid, fixture.postmaster))
         load_end = os.getloadavg()
-        final_ticks, pages, final_own = proc_tree(pid) if pid else (0, 0, 0)
-        pg_final = proc_tree(fixture.postmaster)[0] if fixture.postmaster else None
+        final_ticks, pages, final_own, pg_final = boundary(samples[-1])
 
     server_own = (final_own - own) / tick_hz if pid else None
     cpu = (final_ticks - ticks) / tick_hz if pid else None
@@ -1044,9 +1127,10 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
                events=event_counts, event_meta=event_meta, by_writer=by_writer,
                retired=sum(amount for key, amount in errors.items()
                            if key.startswith(("recovery: ", "prepare commit: "))))
-    row.update(samples=samples, hz=tick_hz, servers=cpu_mask("CY_SERVER"),
+    row.update(samples=samples, pre_drain=pre_drain, hz=tick_hz, servers=cpu_mask("CY_SERVER"),
                client_mask=cpu_mask("CY_CLIENT"), topo=topology())
-    row.update(queue_series=queue_series, initial=initial, boundary_lag=boundary_lag,
+    row.update(window_started=started, queue_series=queue_series,
+               initial=initial, boundary_lag=boundary_lag,
                writers=len({state[1] for _, state in clients}),
                active_cpu=active_cpu, active_self=active_self,
                tail_cpu=tail_cpu, tail_self=tail_self,
@@ -1055,7 +1139,8 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
                cpu_per_accepted=cpu_per_accepted,
                cpu_per_accepted_window=cpu_per_accepted_window)
     if queue_at_end is not None:
-        row.update(queue_pending=queue_at_end[0], queue_oldest_seconds=queue_at_end[1],
+        row.update(index_states=io.index_states, drain_begin_sample=drain_begin_sample,
+                   queue_pending=queue_at_end[0], queue_oldest_seconds=queue_at_end[1],
                    queue_pending_after_drain=queue_final[0],
                    queue_drain_seconds=drain_elapsed,
                    queue_dead_before=dead_before, queue_dead_after=queue_final[2])
@@ -1125,6 +1210,7 @@ def serve(tmp, output):
         if order == "reverse":
             layouts.reverse()
         failed = []
+        expected_repos = [1, 0]  # Deployment.prepare seeds alice/existing on zero.
         for layout in layouts:
             plan = distribution(layout)
             config = SimpleNamespace(
@@ -1146,6 +1232,7 @@ def serve(tmp, output):
                         repositories=1 if layout == "branches" else plan.count(k),
                         actor=actor)
                     homes.append(Fixture(local, work, dep.base, ssh, pgid))
+                    expected_repos[k] += 1 + len(homes[-1].repos)  # read + push
                     require(git("ls-remote",
                                 homes[-1].remote(homes[-1].read_repo, "ssh"),
                                 "refs/heads/main", env=homes[-1].env(actor, "ssh")),
@@ -1170,6 +1257,8 @@ def serve(tmp, output):
                          and not any(v for k, v in row["drain"].items() if k != "ok")
                          and row["attempts"] == row["verified"] + row["verified_late"]
                          and not row["queue_pending_after_drain"] and not row["queue_dead_after"]
+                         and not io.unfinished()
+                         and all([v[0] for v in pair] == expected_repos for pair in io.index_states)
                          and row["heads_match"]
                          and all(w["exact_tip"] and w["exact_history"] and w["verified"]
                                  for w in row["by_writer"])
