@@ -1,7 +1,7 @@
-name: Profile signed-in document costs on Codeyard and Gitea
+name: Measure repository SQL plans on uneven catalogues
 on:
   push:
-    branches: [codeyard-route-bench]
+    branches: [codeyard-db-plans]
 
 permissions:
   contents: read
@@ -9,7 +9,7 @@ permissions:
 jobs:
   push:
     runs-on: ubuntu-24.04
-    timeout-minutes: 95
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -21,7 +21,7 @@ jobs:
       FIRST: ${{ matrix.first }}
       LAYOUT: isolated
       ENGINE: ${{ matrix.engine }}
-      SUITE: profile
+      BUILD: codeyard
       DB_ORDER: ${{ matrix.order }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -51,32 +51,9 @@ jobs:
           sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends "postgresql-$PG_MAJOR" "postgresql-client-$PG_MAJOR" "postgresql-$PG_MAJOR-jit"
           dpkg-query -W "postgresql-$PG_MAJOR" "postgresql-$PG_MAJOR-jit"
           test -s "/usr/lib/postgresql/$PG_MAJOR/lib/llvmjit.so"
-      - name: Pin upstream release and browser driver
-        run: |
-          set -euo pipefail
-          curl --proto '=https' --proto-redir '=https' -fLsS --max-time 150 --retry 2 -o "$RUNNER_TEMP/gitea" https://github.com/go-gitea/gitea/releases/download/v28.4.0/gitea-28.4.0-linux-amd64
-          echo "154e775bd6bb589fc14cd93a689d8fbc64090aaa3ec537f0e3af298b13c6d386  $RUNNER_TEMP/gitea" | sha256sum --strict -c -
-          chmod 0500 "$RUNNER_TEMP/gitea"
-          "$RUNNER_TEMP/gitea" --version
-          google-chrome --version
-          /usr/bin/python3.12 -m venv "$RUNNER_TEMP/client"
-          "$RUNNER_TEMP/client/bin/pip" install --require-hashes --only-binary=:all: -r push-bench/client/browser.txt
-          echo "$RUNNER_TEMP/client/bin" >> "$GITHUB_PATH"
-          echo "GITEA_BIN=$RUNNER_TEMP/gitea" >> "$GITHUB_ENV"
-      - name: Exercise signed-in Chrome, issues, and real Git clients
+      - name: Measure plans on a disposable Codeyard schema
         working-directory: push-bench
-        run: |
-          set -euo pipefail
-          case "$DB_ORDER" in
-            forward) builds=(codeyard gitea) ;;
-            reverse) builds=(gitea codeyard) ;;
-            *) exit 2 ;;
-          esac
-          status=0
-          for name in "${builds[@]}"; do
-            BUILD="$name" bash run.sh || status=1
-          done
-          exit "$status"
+        run: bash run.sh
       - name: Upload measurements
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
