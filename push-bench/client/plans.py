@@ -144,14 +144,25 @@ def observe(run,seq,label,phase):
     assert doc==expected and json.loads(sealed)==accepted
     return [seq,phase,len(encode(doc)),hashlib.sha256((encode(doc)+sealed).encode()).hexdigest()]
 
-def wal_frame(path):
+def wal_frame(path, after_refusal=False):
     # One connection after the server stopped. Require matching WAL-index
     # headers and account for checkpoint resets via salt, not file size.
     with open(str(path) + "-shm", "rb") as f:
-        b = f.read(96)
-    assert b[:48] == b[48:] and b[12] == 1 and struct.unpack_from("=I", b)[0] == 3007000
+        b = f.read(100)
+    assert len(b)==100 and b[:48] == b[48:96] and b[12] == 1 and struct.unpack_from("=I", b)[0] == 3007000
     size, frame = struct.unpack_from("=HI", b, 14)
-    assert size == 4096 and frame > 0
+    assert size==4096, (size,frame)
+    if not frame:
+        # A writer can restart a fully checkpointed log and then roll
+        # back without publishing any frames. Only accept an empty start
+        # after the three deliberate constraint failures, never at commit.
+        assert after_refusal and struct.unpack_from("=I",b,96)[0]==0
+        a=c=0
+        for x,y in struct.iter_unpack("=II",b[:40]):
+            a=(a+x+c)&0xffffffff
+            c=(c+y+a)&0xffffffff
+        assert (a,c)==struct.unpack_from("=II",b,40)
+        print("validated empty WAL before dead transition",flush=True)
     return b[32:40], frame
 
 
@@ -167,13 +178,13 @@ def sample(label, url, path, conn):
             return text.strip()
         return "|".join(str(v) for row in conn.execute(sql).fetchmany(2) for v in row)
 
-    def batch(stmts):
+    def batch(stmts, *, after_refusal=False):
         if postgres:
             stats = "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(),'0/0')"
             data = run(stats + "; BEGIN;" + ";".join(stmts) + "; COMMIT;" + stats)
             a, b = map(int, data.splitlines())
             return b - a
-        a = wal_frame(path)
+        a = wal_frame(path,after_refusal)
         with conn:
             conn.execute("BEGIN IMMEDIATE")
             for stmt in stmts:
@@ -420,7 +431,7 @@ def sample(label, url, path, conn):
                 except sqlite3.IntegrityError as e:assert str(e)==why
                 else:raise AssertionError('lost immutable plan')
                 retained()
-        costs.append(batch([f"UPDATE {table} SET state='dead',error_code='attempt_limit',attempts=5{pred} AND state='staged'"]))
+        costs.append(batch([f"UPDATE {table} SET state='dead',error_code='attempt_limit',attempts=5{pred} AND state='staged'"],after_refusal=split))
         retained()
         assert run(f"SELECT count(*) FROM {table}{pred} AND state='dead' AND accepted IS NULL")=="1"
         # The unique unsealed fence must reject this second staged occurrence.
