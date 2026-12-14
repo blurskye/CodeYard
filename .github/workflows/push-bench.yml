@@ -1,7 +1,7 @@
 name: Profile signed-in document costs on Codeyard and Gitea
 on:
   push:
-    branches: [codeyard-route-bench]
+    branches: [codeyard-read-refusals]
 
 permissions:
   contents: read

@@ -248,7 +248,7 @@ def serving(args, work, url, output):
                SSH_MODE="builtin", PUBLIC_URL=base, PUBLIC_HTTP_CLONE_BASE=base,
                PUBLIC_SSH_CLONE_BASE=ssh, COOKIE_SECURE="false", CI_EXECUTION_MODE="local",
                CI_TRUSTED_ACTOR_IDS="1,2,3,4", CI_LOCAL_RUNNER="false",
-               SECRETS_MASTER_KEY=secrets.token_hex(32), RUST_LOG="warn,codeyard_git_storage::repositories::post_receive::worker=info", NO_COLOR="1")
+               SECRETS_MASTER_KEY=secrets.token_hex(32), RUST_LOG="warn,codeyard_git_storage::repositories::post_receive::worker=info,codeyard_git_storage::repositories::post_receive::settings=debug", NO_COLOR="1")
     if url:
         if "?" in url:
             raise BenchError("fixture URL already contains options")

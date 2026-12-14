@@ -94,10 +94,36 @@ def login(browser, fixture, user):
     return page
 
 
+# Only closed categories and counts leave the disposable fixture. A matching
+# repository and interval is correlation, not proof of the failing request.
+def refusals(log, start, stop, target):
+    assert 0 <= start <= stop and stop-start <= 16*1024*1024
+    with log.open("rb") as source:
+        source.seek(start)
+        chunk = source.read(stop-start)
+    assert len(chunk)==stop-start
+    hits = Counter()
+    for line in chunk.splitlines():
+        if b"head_read_refusal" not in line:
+            continue
+        fields = re.sub(rb"\x1b\[[0-9;]*m",b"",line).split(b"head_read_refusal",1)[1]
+        why = re.search(rb'\breason="?(head_lease|settings_marker|ref_publication_marker|head_fences_query|settings_pending|ref_publication_pending|head_reservation_timeout|head_reservation_query|head_reserved)\b',fields)
+        which = re.search(rb'\brepo_id=(?:Some\()?([0-9]{1,19})\b',fields)
+        key = "same" if which and int(which[1])==target else "other" if which else "unknown"
+        hits[key+":"+(why[1].decode() if why else "unknown")] += 1
+    return dict(hits)
+
+
 def browse(page, fixture, i):
     label, url, repo = documents(fixture, i)
+    log = fixture.work/"server.log"
+    before = log.stat().st_size if not upstream else None
     start = clock()
     response = page.goto(url, wait_until="load")
+    if not upstream:
+        stop = log.stat().st_size
+        data["overlap"].append([data["stage"],i,label,response.status if response else 0,
+                                round((clock()-start)*1000,2),refusals(log,before,stop,fixture.repo_ids[repo])])
     if not response or response.status != 200 or response.url != url:
         status = response.status if response else 0
         reason = "other"
@@ -105,12 +131,24 @@ def browse(page, fixture, i):
             # Only classify the page. Never return the body or URL in artifacts.
             try:
                 text = page.locator("body").inner_text(timeout=1500).lower()
-                reason = next((phrase for phrase in (
+                raw = response.body()
+                assert len(raw)<=4*1024*1024
+                html = raw.decode("utf8", errors="replace").lower()
+                phrases = (
+                    "repository data is temporarily unavailable", "page rendering busy",
+                    "tree listing unavailable", "preview metadata is unavailable",
+                    "repository preview is unavailable", "migration status unavailable",
+                    "repository services are unavailable", "repository not found",
+                    "sign-in unavailable", "repository downloads are busy",
+                    "too many requests", "try again in a moment",
                     "storage node unavailable", "git storage is temporarily unavailable",
                     "repository storage is unavailable", "session authority is temporarily unavailable",
                     "the service is temporarily unavailable", "repository storage unavailable",
                     "repository is temporarily unavailable", "service unavailable",
-                ) if phrase in text), reason)
+                )
+                reason = next((phrase for phrase in phrases if phrase in text), reason)
+                source = next((phrase for phrase in phrases if phrase in html), "other")
+                data["classified"].append([data["stage"],i,label,len(raw),len(text),reason,source])
             except Exception:
                 reason = "unreadable"
         data["document_failures"].append([data["stage"], i, label, status, reason])
@@ -448,6 +486,8 @@ def routes(profile, fixture, pages, phase):
 
 def main():
     data["document_failures"] = []
+    data["classified"] = []
+    data["overlap"] = []
     assert os.environ["SUITE"] == "profile" and not ci
     args = bench.parse_args()
     assert len(os.sched_getaffinity(0)) == 4 and args.repositories == 8 and args.users == 3
@@ -474,6 +514,9 @@ def main():
             data["tree"] = oid(fixture.source, "HEAD^{tree}")
             if not upstream:
                 data["workers"] = bench.started_workers(work / "server.log")
+                rows = bench.fixture_rows(io, "SELECT name,id FROM repositories WHERE name LIKE 'bench-%-push-_' LIMIT 10")
+                fixture.repo_ids = {name:int(ident) for name,ident in rows}
+                assert len(rows)==len(fixture.repo_ids)==len(set(fixture.repo_ids.values()))==8
             stage("initial-drain")
             settle(io, run)
             tips = [data["seed"]] * 8
@@ -508,11 +551,26 @@ def main():
                     for group in raw:
                         group.context.close()
                     for name, count, web, seconds in [
-                        ("push8", 8, False, 60), ("mixed2", 2, True, 45), ("mixed8", 8, True, 60)
+                        ("push8", 8, False, 60), ("mixed2", 2, True, 60), ("mixed8", 8, True, 180)
                     ]:
                         with tempfile.TemporaryDirectory(dir=work) as folder:
                             window(profile, fixture, pages, io, run, Path(folder), tips, attempts, name, count, web, seconds)
                     routes(profile, fixture, pages, "after")
+                    if not upstream:
+                        log = work / "server.log"
+                        end = log.stat().st_size
+                        assert end<=128*1024*1024
+                        total = Counter()
+                        offset = 0
+                        while offset<end:
+                            with log.open("rb") as src:
+                                src.seek(offset)
+                                part = src.read(min(8*1024*1024,end-offset))
+                            length = len(part) if offset+len(part)==end else part.rfind(b"\n")+1
+                            assert length>0
+                            total.update(refusals(log,offset,offset+length,-1))
+                            offset += length
+                        data["total_refusals"] = dict(total)
                 finally:
                     browser.close()
     stage("complete")
