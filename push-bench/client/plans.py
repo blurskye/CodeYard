@@ -49,21 +49,46 @@ def sql_seed():
              SELECT u.id,'copy-'||r.name,'/owned/copy-'||r.name||'.git',TRUE,r.id,r.id
              FROM repositories r JOIN users a ON a.id=r.owner_user_id JOIN users u ON u.username='sample-2'
              WHERE a.username='sample-1' AND r.name<>'project-5119' ORDER BY r.id LIMIT 256"""
-    # Thirty-two thousand unrelated follows, with 1 in 64 pairs blocked.
-    for i in range(0, 64, 4):
-        yield f"""INSERT INTO social_pairs(lo_id,hi_id,follow_lo_hi,block_hi_lo)
-                  SELECT a.id,b.id,((b.id-a.id)%64<>0),((b.id-a.id)%64=0) FROM users a JOIN users b
-                  ON b.id>a.id AND b.id<=a.id+64 WHERE a.username LIKE 'sample-%' AND b.username LIKE 'sample-%'
+    # Seed genuine stamped grants and engagement before the blocks.
+    for table in ("repo_access", "stars", "watches"):
+        cols, extra = (",access_level", ",3") if table=="repo_access" else ("", "")
+        users = "u.username='sample-2'" if extra else "u.id BETWEEN a.id+1 AND a.id+129"
+        yield f"""INSERT INTO {table}(repo_id,user_id{cols})
+              SELECT r.id,u.id{extra} FROM repositories r JOIN users a ON a.id=r.owner_user_id
+              JOIN users u ON {users} WHERE a.username='sample-1' AND r.name='project-5119'"""
+    # Three subjects: outgoing, incoming and mutual. A fourth retained
+    # cutoff is the only reason to hide an old edge; a fifth is too old.
+    yield """INSERT INTO social_pairs(lo_id,hi_id,block_lo_hi,block_hi_lo)
+             SELECT a.id,b.id,b.id<>a.id+3,b.id<>a.id+2 FROM users a JOIN users b
+               ON b.id BETWEEN a.id+2 AND a.id+4 WHERE a.username='sample-1'"""
+    yield """INSERT INTO block_cutoffs(owner_kind,owner_id,owner_user_id,user_id,cutoff)
+             SELECT 'user',a.id,a.id,b.id,CASE WHEN b.id=a.id+6 THEN 1 ELSE
+                (SELECT max(block_gen) FROM watches) END FROM users a JOIN users b
+             ON b.id BETWEEN a.id+4 AND a.id+6 WHERE a.username='sample-1'"""
+    # Keep unrelated users dense in both directions. Give a subset of
+    # blocked pairs retained stamps so that scanning cutoffs also costs.
+    for i in range(0,64,4):
+        yield f"""INSERT INTO social_pairs(lo_id,hi_id,follow_lo_hi,block_lo_hi,block_hi_lo)
+                  SELECT a.id,b.id,((b.id-a.id)%8 NOT IN (0,1)),((b.id-a.id)%8=0),((b.id-a.id)%8=1)
+                  FROM users a JOIN users b ON b.id>a.id AND b.id<=a.id+64
+                  WHERE a.username LIKE 'sample-%' AND b.username LIKE 'sample-%'
                   AND a.username NOT IN ('sample-1','sample-2') AND b.username NOT IN ('sample-1','sample-2')
                   AND a.id%64 BETWEEN {i} AND {i+3}"""
-    yield """INSERT INTO repo_access(repo_id,user_id,access_level)
-             SELECT r.id,u.id,3 FROM repositories r JOIN users a ON a.id=r.owner_user_id
-             JOIN users u ON u.username='sample-2' WHERE a.username='sample-1' AND r.name='project-5119'"""
+    yield """INSERT INTO block_cutoffs(owner_kind,owner_id,owner_user_id,user_id,cutoff)
+             SELECT 'user',lo_id,lo_id,hi_id,1 FROM social_pairs WHERE hi_id-lo_id IN (16,32,48,64)"""
 
 
 def states():
+    prev = {}
     for ix in ([True, False] if reverse else [False, True]):
-        yield ix, (list(ddl.values()) if ix else ["DROP INDEX " + key for key in ddl] if reverse else [])
+        cur = ddl["new" if ix else "old"]
+        yield ix, ["DROP INDEX " + key for key in prev] + list(cur.values()), cur
+        prev = cur
+
+
+shape = """SELECT count(*),count(*) FILTER (WHERE block_hi_lo),
+           count(*) FILTER (WHERE block_lo_hi),(SELECT count(*) FROM block_cutoffs) FROM social_pairs"""
+tables = ("users", "repositories", "repo_access", "social_pairs", "stars", "watches", "block_cutoffs")
 
 
 def pg_probe(db, work):
@@ -86,16 +111,17 @@ def pg_probe(db, work):
     assert (count, forks) == (8960, 256)
     result.update(actor=actor, rows=count, forks=forks)
     vals = f"('SAMPLE-1','Project-5119',{actor},'offline-fixture','unused')"
-    for indexed, change in states():
-        run("; ".join(change + ["ANALYZE users; ANALYZE repositories; ANALYZE repo_access; ANALYZE social_pairs; ANALYZE social_pair_projections;"]))
-        result["social"] = list(map(int, run("SELECT count(*),count(*) FILTER (WHERE block_hi_lo) FROM social_pairs;").split("|")))
-        if indexed:
-            result["index_bytes"] = {k: int(run(f"SELECT pg_relation_size('{k}');")) for k in ddl}
+    run("; ".join(ddl["views"]) + ";")
+    result["index_bytes"] = {}
+    for indexed, change, keys in states():
+        run("; ".join(change + ["ANALYZE " + t for t in (*tables, "social_pair_projections")]) + ";")
+        result["social"] = list(map(int, run(shape + ";").split("|")))
+        result["index_bytes"].update({k: int(run(f"SELECT pg_relation_size('{k}');")) for k in keys})
         for label in sorted(queries, reverse=reverse):
             sql = queries[label]
             expected = run(f"PREPARE check_page(text,text,bigint,text,text) AS "
-                           f"SELECT name,native_access,forks,packages FROM ({sql}) p; EXECUTE check_page{vals};")
-            assert expected == "project-5119|3|0|0", expected
+                           f"SELECT name,native_access,forks,packages,stars_count,watchers_count,starred,watch_level FROM ({sql}) p; EXECUTE check_page{vals};")
+            assert expected == "project-5119|3|0|0|125|125|t|watching", expected
             batch = [f"PREPARE page(text,text,bigint,text,text) AS {sql};"]
             files = [work / f"plan-{int(indexed)}-{label}-{i}" for i in range(12)]
             for path in files:
@@ -134,15 +160,17 @@ def lite_probe(conn):
     actor, = conn.execute("SELECT id FROM users WHERE username='sample-2'").fetchone()
     result.update(actor=actor, rows=count, forks=forks)
     vals = {"1": "SAMPLE-1", "2": "Project-5119", "3": actor, "4": "offline-fixture", "5": "unused"}
-    for indexed, change in states():
+    for stmt in ddl["views"]:
+        conn.execute(stmt)
+    result["index_bytes"] = {}
+    for indexed, change, keys in states():
         for stmt in change:
             conn.execute(stmt)
-        for table in ("users", "repositories", "repo_access", "social_pairs"):
+        for table in tables:
             conn.execute("ANALYZE " + table)
-        result["social"] = conn.execute("SELECT count(*),sum(block_hi_lo) FROM social_pairs").fetchone()
-        if indexed:
-            result["index_bytes"] = {k: conn.execute(
-                "SELECT sum(pgsize) FROM dbstat WHERE name=?", (k,)).fetchone()[0] for k in ddl}
+        result["social"] = conn.execute(shape).fetchone()
+        result["index_bytes"].update({k: conn.execute(
+            "SELECT sum(pgsize) FROM dbstat WHERE name=?", (k,)).fetchone()[0] for k in keys})
         for label in sorted(queries, reverse=reverse):
             sql = queries[label]
             plan = conn.execute("EXPLAIN QUERY PLAN " + sql, vals).fetchall()
@@ -159,7 +187,9 @@ def lite_probe(conn):
                 cursor = conn.execute(sql, vals)
                 row, = cursor.fetchmany(2)
                 data = dict(zip((field[0] for field in cursor.description), row, strict=True))
-                assert [data[k] for k in ("name", "native_access", "forks", "packages")] == ["project-5119", 3, 0, 0]
+                assert [data[k] for k in (
+                    "name", "native_access", "forks", "packages", "stars_count", "watchers_count",
+                    "starred", "watch_level")] == ["project-5119", 3, 0, 0, 125, 125, 1, "watching"]
             finally:
                 conn.set_progress_handler(None, 0)
             times = []
@@ -186,7 +216,7 @@ def main():
             uri = (work / "state" / "gitserv.db").as_uri() + "?mode=rw"
             with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
                 lite_probe(conn)
-    assert result["social"][0] > 30000 and result["social"][1] >= 440
+    assert result["social"][0] == 30691 and min(result["social"][1:3]) > 3700 and result["social"][3] == 1891
     assert len(result["plans"]) == 2 * len(queries)
     (out / "plans.json").write_text(json.dumps(result, sort_keys=True) + "\n")
 
