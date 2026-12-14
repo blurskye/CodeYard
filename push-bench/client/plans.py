@@ -161,6 +161,9 @@ def sample(work,url,conn,mode):
        JOIN repository_default_tips d ON d.repo_id=p.repo_id AND d.push_sequence=p.sequence
        JOIN post_receive_object_pins x ON x.repo_id=p.repo_id AND x.sequence=p.sequence AND x.oid=d.sha
        WHERE f.ready_at>0 AND p.state='ready' AND p.accepted_at IS NOT NULL""")=='64'
+    # Confirm DB timestamps above, then give each lane a common deterministic
+    # deadline. The tie-break test now has an exact order on both engines.
+    tx(["UPDATE notification_fanout SET ready_at=1 WHERE event_kind='dependency_tip'"])
     measure('users_first',10000,64,'users')
     tx(["UPDATE notification_fanout SET ready_at=CASE WHEN event_kind='dependency_tip' THEN 0 ELSE 1 END"])
     measure('tips_first',10000,64,'tips')
