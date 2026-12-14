@@ -1,4 +1,4 @@
-"""Disposable full-schema Codeyard notification budget rebuild, rollback and multi-shard locking diagnostic."""
+"""Disposable full-schema Codeyard notification fungible credits and opposite-order writes diagnostic."""
 from contextlib import closing
 from pathlib import Path
 import subprocess as sp
@@ -69,10 +69,12 @@ def sample(work,url,conn,mode):
         "INSERT INTO post_receive_repo_capacity(repo_id,pending) SELECT id,0 FROM repositories"])
     assert run("SELECT count(*),min(id),max(id) FROM repositories")=="64|1|64"
     values=dict(mode=mode,version=version,marks=[],checks=[],locks=[],writes=[],rebuild=[],damage=[],cycles=[])
-    parts={'scan':0,'single':1,'split':16,'keys':1,'slots':1}[mode]
+    parts={'scan':0,'single':1,'split':16,'credits':16,'keys':1,'slots':1}[mode]
+    flexible=mode=='credits'
+    layout=config['credits' if flexible else engine]
     compact=mode in ('keys','slots')
     if parts:
-        tx(config[engine]['ddl'])
+        tx(layout['ddl'])
     tx(["INSERT INTO organizations(name) VALUES('fixture-org')"])
     assert run("SELECT id FROM organizations WHERE name='fixture-org'")=="1"
     counts="SELECT count(*),coalesce(sum(CASE WHEN repo_id=1 THEN 1 ELSE 0 END),0) FROM notification_fanout WHERE state='pending'"
@@ -80,7 +82,11 @@ def sample(work,url,conn,mode):
         actual=run(counts)
         assert int(actual.split('|')[0])==n,(phase,n,actual)
         ledger=''
-        if mode=='slots':
+        if flexible:
+            assert run(layout['NOTIFICATION_MISMATCH'])=='0'
+            ledger=run("SELECT count(*),sum(pending),sum(625),0 FROM notification_fanout_budget")
+            assert ledger==f'16|{n}|10000|0'
+        elif mode=='slots':
             projected="""SELECT org_id IS NOT NULL,coalesce(repo_id,org_id),count(*)
                          FROM notification_fanout WHERE state='pending' GROUP BY 1,2"""
             exact="SELECT organization,scope,count(*) FROM notification_fanout_budget GROUP BY 1,2"
@@ -132,7 +138,7 @@ def sample(work,url,conn,mode):
                                            event('rival',other)+"; SELECT 'ok'; ROLLBACK;\n",timeout=5)
                         if code:
                             assert '55P03:' in text,text[-400:]
-                            label='blocked'
+                            label='busy' if 'Notification credits are busy' in text else 'blocked'
                         else:
                             assert text.strip()=='ok'
                             label='entered'
@@ -282,7 +288,7 @@ def sample(work,url,conn,mode):
     tx(["DELETE FROM notification_fanout"])
     check('terminal',0)
     if parts:
-        queries=config[engine]
+        queries=layout
         verify=queries['NOTIFICATION_MISMATCH']
         seed=queries['NOTIFICATION_SEED']
         rebuild=queries['REBUILD_NOTIFICATION_BUDGET']
@@ -293,6 +299,7 @@ def sample(work,url,conn,mode):
             # Mimic excluded destination projection. Actual copy owns both
             # maintenance leases and disables the source-row triggers on load.
             reset=('UPDATE '+charges+' SET budget=625,pending=0' if postgres else 'DELETE FROM '+charges)
+            if flexible:reset='DELETE FROM notification_fanout_scope; UPDATE '+charges+' SET pending=0'
             tx([reset])
             assert run(seed)=='0' and run(verify)==str(int(n!=0))
             tx([rebuild])
@@ -314,7 +321,8 @@ def sample(work,url,conn,mode):
         rebuild_case('empty',0)
         if postgres:
             corruption('missing-seed','DELETE FROM '+charges+' WHERE id=2')
-            corruption('excess-budget','UPDATE '+charges+' SET budget=626 WHERE id=2')
+            if flexible:corruption('false-scope','INSERT INTO notification_fanout_scope VALUES(FALSE,1,1)')
+            else:corruption('excess-budget','UPDATE '+charges+' SET budget=626 WHERE id=2')
             corruption('orphan','UPDATE '+charges+' SET pending=1 WHERE id=2')
         else:
             corruption('orphan','INSERT INTO '+charges+' VALUES(0,1,1)')
@@ -326,7 +334,10 @@ def sample(work,url,conn,mode):
         tx([populate(1,220,'1','skewA'),populate(1,220,'17','skewB'),
             populate(1,220,'33','skewC'),populate(1,52,'33','skewD',True)])
         rebuild_case('skew',712)
-        if postgres:
+        if flexible:
+            assert run('SELECT sum(pending) FROM '+charges)=='712'
+            corruption('wrong-scope','UPDATE notification_fanout_scope SET pending=pending+CASE scope WHEN 1 THEN -1 ELSE 1 END WHERE scope IN (1,17)')
+        elif postgres:
             assert run('SELECT pending FROM '+charges+' WHERE id=1')=='712'
             corruption('wrong-shard','UPDATE '+charges+' SET pending=CASE id WHEN 1 THEN pending-1 ELSE pending+1 END WHERE id IN (1,2)')
         else:
@@ -369,7 +380,7 @@ def sample(work,url,conn,mode):
                         else:
                             assert o.strip()==b'ok'
                             labels.append('ok')
-                    assert sorted(labels)==['budget-deadlock','ok']
+                    assert sorted(labels)==(['ok','ok'] if flexible else ['budget-deadlock','ok'])
                     assert run(counts)=='0|0' and run(verify)=='0'
                     values['cycles'].append([left,right,labels])
                 finally:
@@ -394,7 +405,7 @@ def main():
     args=bench.parse_args()
     pg=os.environ.get("GITSERV_TEST_DATABASE_URL")
     assert bool(pg)==postgres and args.binary and not args.url
-    modes=['scan','split' if postgres else 'slots']
+    modes=['split','credits'] if postgres else ['scan','slots']
     for mode in (reversed(modes) if reverse else modes):
         print('start',mode)
         with tempfile.TemporaryDirectory() as temp, bench.disposable_database(pg) as url:
