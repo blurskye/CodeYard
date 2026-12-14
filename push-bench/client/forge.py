@@ -2,7 +2,6 @@
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, closing
-import hashlib
 import json
 import math
 import os
@@ -99,7 +98,9 @@ def browse(page, fixture, i):
     label, url, repo = documents(fixture, i)
     start = clock()
     response = page.goto(url, wait_until="load")
-    assert response and response.status == 200 and response.url == url
+    if not response or response.status != 200 or response.url != url:
+        status = response.status if response else 0
+        raise bench.BenchError(f"{label} HTTP {status} document mismatch")
     assert repo in page.locator("body").inner_text()
     timing = page.evaluate("""() => {
         const p = performance.getEntriesByType('navigation')[0];
@@ -135,7 +136,7 @@ def create(fixture, i, attempts, durations):
 
 def ledger(io, work, attempts):
     if upstream:
-        sql = "SELECT title FROM issue ORDER BY id LIMIT 501"
+        sql = "SELECT name FROM issue ORDER BY id LIMIT 501"
         if io.url:
             titles = bench.plan_query(io.pg, sql).splitlines()
         else:
@@ -148,6 +149,50 @@ def ledger(io, work, attempts):
     return dict(Counter(("ack" if success else "failed") + ":" +
                         ("absent" if not saved[t] else "once" if saved[t] == 1 else "duplicate")
                         for t, success in attempts.items()))
+
+
+def audit_tips(io, fixture, tips):
+    # Compare persistence with the actual history fetched through Git, not a
+    # local clone or an optimistic client-side view of the branch.
+    if upstream:
+        sql = """SELECT r.name,b.commit_id FROM repository r JOIN branch b ON b.repo_id=r.id
+                 WHERE r.name LIKE 'bench-%-push-_' AND b.name='main' AND NOT b.is_deleted LIMIT 10"""
+        if io.url:
+            rows = [line.split('|') for line in bench.plan_query(io.pg, sql).splitlines()]
+        else:
+            uri = (fixture.work/"gitea.db").as_uri()+"?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+                rows = db.execute(sql).fetchall()
+    else:
+        rows = bench.fixture_rows(io, """SELECT r.name,t.sha FROM repositories r
+                    JOIN repository_default_tips t ON t.repo_id=r.id
+                    WHERE r.name LIKE 'bench-%-push-_' AND t.branch='main' LIMIT 10""")
+    expected = {repo.split('/')[1]: tip for repo, tip in zip(fixture.repos, tips, strict=True)}
+    assert len(rows) == len(expected) == 8 and dict(rows) == expected
+    return dict(rows)
+
+
+def admissions(io, cursor):
+    result = []
+    for _ in range(32):
+        assert type(cursor) is int and cursor >= 0
+        rows = bench.fixture_rows(io, f"""SELECT r.name,u.username,c.head_sha,c.event,c.workflow_path,c.status,c.id
+                   FROM ci_runs c JOIN repositories r ON r.id=c.repo_id
+                   JOIN users u ON u.id=c.triggered_by_id WHERE c.id>{cursor}
+                   ORDER BY c.id LIMIT 256""")
+        for item in rows:
+            assert int(item[6]) > cursor
+            cursor = int(item[6])
+            result.append(item[:6])
+        if len(rows) < 256:
+            return result
+    raise bench.BenchError("workflow evidence exceeded limit")
+
+
+def checkpoint():
+    tmp = out/"partial"
+    tmp.write_text(json.dumps(data)+"\n")
+    tmp.replace(out/"mixed.json")
 
 
 def stats(times):
@@ -249,7 +294,7 @@ def window(fixture, pages, io, run, folder, tips, attempts, name, count, web, se
                     user = (index//5) % len(pages)
                     row["pages"].append(browse(pages[user], fixture, index))
                 except Exception as exc:
-                    errors.append(["browser", index, *problem(exc)])
+                    errors.append(["browser", index, documents(fixture, index)[0], *problem(exc)])
                 index += 1
             else:
                 time.sleep(max(0, min(end, sample, begin+index*1.5 if web else end)-clock()))
@@ -257,6 +302,7 @@ def window(fixture, pages, io, run, folder, tips, attempts, name, count, web, se
         if issue_job:
             issue_job.result()
     row["clients_done"] = clock()-begin
+    row["events"] = [len(group) for group in accepted]
     row["drain"] = settle(io, run)
     row["wall"] = clock()-begin
     attempts.update(local_attempts)
@@ -279,8 +325,9 @@ def window(fixture, pages, io, run, folder, tips, attempts, name, count, web, se
             if receipt[2]:
                 expected[fixture.repos[idx].split("/")[1], fixture.accounts[idx%3].name,
                          receipt[0], "push", ".github/workflows/ci.yml"] += 1
+    row["sealed"] = audit_tips(io, fixture, tips)
     if ci:
-        actual = bench.run_rows(io, cursor)
+        actual = admissions(io, cursor)
         assert Counter(tuple(r[:5]) for r in actual) == expected
         row["admissions"] = actual
     flat = [r for group in accepted for r in group]
@@ -292,6 +339,7 @@ def window(fixture, pages, io, run, folder, tips, attempts, name, count, web, se
     row["on_rate"] = row["on"]/seconds
     if throttle:
         row["missed"] = seconds*11 - len(flat)
+    checkpoint()
     print(name, row["on"], row["late"], round(row["on_rate"], 3), round(row["batch_rate"], 3),
           row["browser"], row["api"], errors[:4], flush=True)
 
@@ -319,11 +367,13 @@ def main():
                                     account_factory=factory, workflow=ci)
             data["repos"] = fixture.repos
             data["seed"] = oid(fixture.source)
+            data["tree"] = oid(fixture.source, "HEAD^{tree}")
             if not upstream:
                 data["workers"] = bench.started_workers(work / "server.log")
             stage("initial-drain")
             settle(io, run)
             tips = [data["seed"]] * 8
+            data["initial_tips"] = audit_tips(io, fixture, tips)
             attempts = {}
             with sync_playwright() as pw:
                 stage("browser-login")
@@ -362,5 +412,5 @@ if __name__ == "__main__":
         print("failure", data["failure"], flush=True)
         status = 1
     finally:
-        (out/"mixed.json").write_text(json.dumps(data)+"\n")
+        checkpoint()
     sys.exit(status)

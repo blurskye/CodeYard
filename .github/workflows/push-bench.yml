@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        order: [forward]
+        order: [forward, reverse, workflows]
         engine: [sqlite, postgres]
         first: [http, ssh]
     env:
@@ -21,7 +21,7 @@ jobs:
       FIRST: ${{ matrix.first }}
       LAYOUT: isolated
       ENGINE: ${{ matrix.engine }}
-      SUITE: smoke
+      SUITE: full
       DB_ORDER: ${{ matrix.order }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
