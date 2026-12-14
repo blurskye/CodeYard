@@ -1,4 +1,4 @@
-name: Inspect actual Git publication costs on historical PostgreSQL
+name: Compare baseline and candidate under mixed Git and API traffic
 on:
   push:
     branches: [codeyard-push-bench]
@@ -9,18 +9,14 @@ permissions:
 jobs:
   push:
     runs-on: ubuntu-24.04
-    timeout-minutes: 18
+    timeout-minutes: 95
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - order: forward
-            first: http
-          - order: reverse
-            first: ssh
+        order: [forward, reverse]
+        first: [http, ssh]
     env:
-      PG_MAJOR: "16"
-      ENGINE: postgres
+      PG_MAJOR: "19"
       FIRST: ${{ matrix.first }}
       LAYOUT: isolated
       DB_ORDER: ${{ matrix.order }}
@@ -29,23 +25,51 @@ jobs:
         with:
           lfs: true
           persist-credentials: false
-      - name: Replay original owner pushes on the same runner image
+      - name: Install matching PostgreSQL server and client
+        run: |
+          set -euo pipefail
+          key="$RUNNER_TEMP/pgdg.asc"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --max-time 60 -o "$key" https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "0144068502a1eddd2a0280ede10ef607d1ec592ce819940991203941564e8e76  $key" | sha256sum --strict -c -
+          sudo install -Dm644 "$key" /usr/share/keyrings/codeyard-pgdg.asc
+          echo "deb [signed-by=/usr/share/keyrings/codeyard-pgdg.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/codeyard-pgdg.list
+          # Use the runner's Ubuntu base sources and exactly one PGDG signing key.
+          sources="$RUNNER_TEMP/codeyard-apt"
+          mkdir "$sources"
+          cp /etc/apt/sources.list.d/codeyard-pgdg.list "$sources/"
+          for base in /etc/apt/sources.list.d/ubuntu*.{list,sources}; do
+            if [[ -f "$base" ]]; then cp "$base" "$sources/"; fi
+          done
+          apt_opts=(-o "Dir::Etc::sourceparts=$sources" -o Acquire::Retries=3)
+          sudo apt-get "${apt_opts[@]}" update
+          sudo install -d /etc/postgresql-common/createcluster.d
+          echo "create_main_cluster = false" | sudo tee /etc/postgresql-common/createcluster.d/99-codeyard.conf
+          sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends "postgresql-$PG_MAJOR" "postgresql-client-$PG_MAJOR" "postgresql-$PG_MAJOR-jit"
+          dpkg-query -W "postgresql-$PG_MAJOR" "postgresql-$PG_MAJOR-jit"
+          test -s "/usr/lib/postgresql/$PG_MAJOR/lib/llvmjit.so"
+      - name: Measure pushes, reads and durable workflow admission
         working-directory: push-bench
         run: |
           set -euo pipefail
-          # Historical binary and preinstalled image only, no product compatibility target.
-          cases=(default off)
-          if [[ $DB_ORDER == reverse ]]; then cases=(off default); fi
+          # Each combination occupies every slot once. Each immediate
+          # predecessor occurs once, with two hosts per transport order.
+          case "$DB_ORDER:$FIRST" in
+            forward:http) cases=(base-sqlite next-sqlite next-postgres base-postgres) ;;
+            reverse:http) cases=(next-sqlite base-postgres base-sqlite next-postgres) ;;
+            forward:ssh)  cases=(base-postgres next-postgres next-sqlite base-sqlite) ;;
+            reverse:ssh)  cases=(next-postgres base-sqlite base-postgres next-sqlite) ;;
+            *) exit 2 ;;
+          esac
           status=0
           for mode in "${cases[@]}"; do
-            ARM="$mode" bash run.sh || status=1
+            BUILD="${mode%-*}" ENGINE="${mode#*-}" bash run.sh || status=1
           done
           exit "$status"
       - name: Upload measurements
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: plans-${{ matrix.order }}-${{ matrix.first }}
+          name: paired-${{ matrix.order }}-${{ matrix.first }}
           path: push-bench/results/
           retention-days: 14
           if-no-files-found: error

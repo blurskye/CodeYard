@@ -2,8 +2,10 @@
 set -euo pipefail
 umask 077
 [[ $EUID != 0 && $ENGINE =~ ^(sqlite|postgres)$ && $LAYOUT =~ ^(isolated|branches)$ ]]
-[[ $ARM =~ ^(default|off)$ ]]
-export out="$PWD/results/$ARM"
+[[ $BUILD =~ ^(base|next)$ ]]
+assets=.
+if [[ $BUILD == next ]]; then assets=next; fi
+export out="$PWD/results/$BUILD-$ENGINE"
 mkdir -p "$out"
 work=$(mktemp -d /tmp/cy-rates.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
@@ -14,7 +16,7 @@ export CY_SERVER CY_CLIENT
 CY_SERVER=$(python3 -I -c 'import os; print(",".join(map(str,sorted(os.sched_getaffinity(0)))))')
 CY_CLIENT=$CY_SERVER
 {
-    echo "$GITHUB_SHA $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT $ENGINE $LAYOUT"
+    echo "$GITHUB_SHA $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT $ENGINE $LAYOUT $BUILD"
     date -u
     lscpu
     taskset -pc $$
@@ -29,17 +31,16 @@ CY_CLIENT=$CY_SERVER
 } | tee "$out/host.txt"
 [[ $(nproc) == 4 ]]
 sha256sum --strict -c inputs.sha256
-gzip -dc codeyard.gz > "$work/codeyard"
-tar xzf runtime.tar.gz -C "$work"
+gzip -dc "$assets/codeyard.gz" > "$work/codeyard"
+tar xzf "$assets/runtime.tar.gz" -C "$work"
 chmod 0500 "$work/codeyard" "$work/act"
-cp runtime.sha256 inputs.sha256 "$out/"
+cp "$assets/runtime.sha256" inputs.sha256 "$out/"
 (cd "$work"; sha256sum --strict -c "$out/runtime.sha256")
 export CI_ACT_BINARY="$work/act" WEBUI_DIST="$work/webui" bin="$work/codeyard"
 code=0
 if [[ $ENGINE == postgres ]]; then
-    [[ $PG_MAJOR == 16 ]]
-    PG_BIN=$(pg_config --bindir)
-    [[ $("$PG_BIN/postgres" --version) == "postgres (PostgreSQL) 16.16 "* ]]
+    [[ $PG_MAJOR == 19 ]]
+    PG_BIN="/usr/lib/postgresql/$PG_MAJOR/bin"
     export PG_BIN
     "$PG_BIN/postgres" --version | tee -a "$out/host.txt"
     TMPDIR=/tmp bash scripts/builder-test.sh env TMPDIR="$work" bash sweep.sh || code=$?
