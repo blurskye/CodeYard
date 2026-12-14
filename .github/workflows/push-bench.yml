@@ -1,7 +1,7 @@
-name: Measure mixed Git and API traffic through local search completion
+name: Compare two and four post-receive workers under mixed Git and API traffic
 on:
   push:
-    branches: [codeyard-push-bench]
+    branches: [codeyard-workers-bench]
 
 permissions:
   contents: read
@@ -53,10 +53,10 @@ jobs:
           set -euo pipefail
           # Each database runs first on both an HTTP-first and an SSH-first host.
           case "$DB_ORDER:$FIRST" in
-            forward:http) cases=(next-sqlite next-postgres) ;;
-            reverse:http) cases=(next-postgres next-sqlite) ;;
-            forward:ssh)  cases=(next-sqlite next-postgres) ;;
-            reverse:ssh)  cases=(next-postgres next-sqlite) ;;
+            forward:http) cases=(w2-sqlite w4-sqlite w4-postgres w2-postgres) ;;
+            reverse:http) cases=(w4-postgres w2-postgres w2-sqlite w4-sqlite) ;;
+            forward:ssh) cases=(w4-sqlite w2-sqlite w2-postgres w4-postgres) ;;
+            reverse:ssh) cases=(w2-postgres w4-postgres w4-sqlite w2-sqlite) ;;
             *) exit 2 ;;
           esac
           status=0

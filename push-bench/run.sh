@@ -2,11 +2,15 @@
 set -euo pipefail
 umask 077
 [[ $EUID != 0 && $ENGINE =~ ^(sqlite|postgres)$ && $LAYOUT =~ ^(isolated|branches)$ ]]
-[[ $BUILD =~ ^(base|next)$ ]]
-assets=.
-if [[ $BUILD == next ]]; then assets=next; fi
+case "$BUILD" in
+    w2) export WORKERS=2 ;;
+    w4) export WORKERS=4 ;;
+    *) exit 2 ;;
+esac
+assets=next
 export out="$PWD/results/$BUILD-$ENGINE"
-mkdir -p "$out"
+mkdir -p results
+mkdir "$out"
 work=$(mktemp -d /tmp/cy-rates.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 ulimit -c 0

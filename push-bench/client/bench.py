@@ -245,7 +245,7 @@ def serving(args, work, url, output):
                SSH_MODE="builtin", PUBLIC_URL=base, PUBLIC_HTTP_CLONE_BASE=base,
                PUBLIC_SSH_CLONE_BASE=ssh, COOKIE_SECURE="false", CI_EXECUTION_MODE="local",
                CI_TRUSTED_ACTOR_IDS="1,2,3,4", CI_LOCAL_RUNNER="false",
-               SECRETS_MASTER_KEY=secrets.token_hex(32), RUST_LOG="warn", NO_COLOR="1")
+               SECRETS_MASTER_KEY=secrets.token_hex(32), RUST_LOG="warn,codeyard_git_storage::repositories::post_receive::worker=info", NO_COLOR="1")
     if url:
         if "?" in url:
             raise BenchError("fixture URL already contains options")
@@ -1507,6 +1507,19 @@ def phases(paths, offsets):
     return {key: {"count": values[0], "total_ms": values[1]} for key, values in sorted(totals.items())}
 
 
+def started_workers(log):
+    # One startup record, emitted after the server owns all replay tasks.
+    with log.open("rb") as source:
+        lines = source.read(1 << 20)
+    lines = re.sub(rb"\x1b\[[0-9;]*m", b"", lines)
+    found = re.findall(
+        rb"\bINFO\s+codeyard_git_storage::repositories::post_receive::worker: "
+        rb"post-receive workers started\s+workers=(\d+)\b", lines)
+    if len(found) != 1:
+        raise BenchError("replay worker count unavailable")
+    return int(found[0])
+
+
 def read_env(name):
     value = os.environ.get(name)
     if not value:
@@ -1680,6 +1693,8 @@ def main(args):
                                      env=GIT_ENV, timeout=args.timeout)
                 assert not code and re.fullmatch("[0-9a-f]{40}", seed.strip())
                 meta["seed"] = seed.strip()
+                meta["started_workers"] = started_workers(work / "server.log")
+                assert meta["started_workers"] == args.replay_workers == {"w2": 2, "w4": 4}[meta["build"]]
                 # Match each numbered writer to its real, accepted repository role.
                 membership = """SELECT count(*),count(*) FILTER (WHERE u.is_admin),
                        count(*) FILTER (WHERE u.id=r.owner_user_id),

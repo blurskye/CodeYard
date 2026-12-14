@@ -10,7 +10,8 @@ assert __debug__ and sys.flags.isolated
 assert c["database"] == os.environ["ENGINE"] and c["topology"] == os.environ["LAYOUT"]
 assert c["users"] == 3 and c["available_cpus"] == 4 and c["window_seconds"] == 60
 assert c["statement_cache"] == "server-default"
-assert c["replay_workers"] is c["postgres_pool"] is c["receive_slots"] is None
+assert c["replay_workers"] == c["started_workers"] == {"w2": 2, "w4": 4}[c["build"]]
+assert c["postgres_pool"] is c["receive_slots"] is None
 if c["database"] == "postgres":
     print("postgres settings", c["settings"])
     assert c["settings"] == ["190000", "auto", "off", "on", "on", "on"]
