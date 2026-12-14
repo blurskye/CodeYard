@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+[[ $EUID != 0 && $PG_MAJOR == 19 && $FIRST =~ ^(http|ssh)$ && $DB_ORDER =~ ^(forward|reverse)$ ]]
+assets=next
+export out="$PWD/results/cells-$DB_ORDER-$FIRST"
+mkdir -p "$out"
+work=$(mktemp -d /tmp/cy-rates.XXXXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+ulimit -c 0
+ulimit -f 2097152
+export RUST_TEST_THREADS=2 RUST_MIN_STACK=33554432
+export CY_SERVER CY_CLIENT
+CY_SERVER=$(python3 -I -c 'import os; print(",".join(map(str,sorted(os.sched_getaffinity(0)))))')
+CY_CLIENT=$CY_SERVER
+{
+    echo "$GITHUB_SHA $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT cells $DB_ORDER $FIRST"
+    date -u
+    lscpu
+    taskset -pc $$
+    free -h
+    df -h /tmp
+    git --version
+    python3 --version
+    cat /proc/pressure/{cpu,io}
+    for f in /sys/fs/cgroup/{cpu.max,memory.max}; do
+        if [[ -r $f ]]; then echo "$f: $(cat "$f")"; fi
+    done
+} | tee "$out/host.txt"
+[[ $(nproc) == 4 ]]
+sha256sum --strict -c cell-inputs.sha256
+gzip -dc "$assets/codeyard.gz" > "$work/codeyard"
+tar xzf "$assets/runtime.tar.gz" -C "$work"
+chmod 0500 "$work/codeyard" "$work/act"
+cp "$assets/runtime.sha256" cell-inputs.sha256 "$out/"
+(cd "$work"; sha256sum --strict -c "$out/runtime.sha256")
+export CI_ACT_BINARY="$work/act" WEBUI_DIST="$work/webui" bin="$work/codeyard"
+export PG_BIN="/usr/lib/postgresql/$PG_MAJOR/bin"
+"$PG_BIN/postgres" --version | tee -a "$out/host.txt"
+code=0
+TMPDIR=/tmp bash scripts/builder-test.sh env TMPDIR="$work" bash pg-cells.sh \
+    timeout -k 150 3000 python3 -IBu client/cells.py 2>"$work/private.log" || code=$?
+printf 'cells\t%d\n' "$code" | tee "$out/status.tsv"
+(cd "$work"; sha256sum --strict -c "$out/runtime.sha256")
+(cd "$out"; find . -type f ! -name receipt.sha256 -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum >"$work/receipt.sha256")
+mv "$work/receipt.sha256" "$out/receipt.sha256"
+exit "$code"
