@@ -50,22 +50,29 @@ probes = ["SELECT count(*) FROM post_receive_pushes WHERE repo_id=37",
           "SELECT oid FROM post_receive_object_pins WHERE repo_id=37 ORDER BY oid,sequence LIMIT 4097"]
 
 
-# All layouts admit identical total inputs, isolate credentials by the
-# profile handoff and retire the plan at done. The synthetic rule input
-# models changing payload size, not actual rule execution.
-widths=(8,8,30,30,120,120,640,640)
+# Same native-push field shape, no matched rule, one accepted update.
+# Inventory includes (n-1) existing tips and the proposed new commit.
+# Each width runs both with and without retry. The old tip is the
+# preceding occurrence's new tip; other retained refs are unchanged.
+widths=(4,4,32,32,128,128,512,512)
 
 def detach(label, seq, repo=37):
-    return label=="detached" or (label=="large" and len(encode(documents(seq,repo)[1]))>4096)
+    if label!="large":return label=="detached"
+    inv,plan,_,_=documents(seq,repo)
+    return len(encode({**inv,**plan}))>4096
 
 def documents(seq,repo):
-    def oid(k):return hashlib.sha256(f"{seq}/{repo}/{k}".encode()).hexdigest()[:40]
-    inv={"required_objects":[oid(i) for i in range(4)]}
-    width=widths[min(seq-hist-1,7)]
-    update=dict(reference="refs/heads/main",old=oid(1),new=oid(2))
-    plan=dict(repo_id=repo,owner_kind="user",owner="bench0",is_private=False,
-              updates=[update],default_branch="main",rule_snapshot={"inputs":[oid(i) for i in range(4,4+width)]})
-    private=dict(credential={"subject":"fixture","salt":oid(900)},browser_session=oid(901))
+    def oid(k):return hashlib.sha256(f"{repo}/{k}".encode()).hexdigest()[:40]
+    n=widths[min(seq-hist-1,7)]
+    old,new=oid(-seq+1),oid(-seq)
+    inv={"required_objects":[old]+[oid(i) for i in range(n-2)]+[new]}
+    update=dict(reference="refs/heads/main",old=old,new=new)
+    plan=dict(version=1,repo_id=repo,actor_id=actor,owner="bench0",owner_kind="user",
+              owner_user_id=actor,owner_org_id=None,is_private=False,disk_path=f"/fixture-{repo}.git",
+              updates=[update],previous_tips=dict(profile=0,webhook=n-1),
+              default_commit=old,default_reference="refs/heads/main",bypasses=[],
+              rule_snapshot=False,replog=False)
+    private=dict(credential={"Token":1})
     return inv,plan,private,[update]
 
 def encode(doc):return json.dumps(doc,separators=(',',':'),sort_keys=True)
@@ -73,22 +80,26 @@ def encode(doc):return json.dumps(doc,separators=(',',':'),sort_keys=True)
 def batches(seq,repo,label):
     inv,plan,private,accepted=documents(seq,repo)
     side=detach(label,seq,repo)
-    clean=inv if side else {**inv,**plan}
+    clean={} if side else {**inv,**plan}
     context=encode({**clean,**private} if label=="current" else clean)
-    reserve=4096+2+len(encode({**inv,**plan,**private}))
+    limit=len(encode(accepted))
+    reserve=limit+len(encode({**inv,**plan,**private})) + (3 if side else int(label!="current"))
     assert reserve<40000
     identifier=f"10000000-0{seq}-4000-8000-{repo:012}"
     selection=f" WHERE id='{identifier}' AND sequence={seq}"
     def change(assign,condition):return f"UPDATE {table} SET {assign}{selection} AND {condition}"
     extra="" if label=="current" else ",private_input"
     val="" if label=="current" else f",'{encode(private)}'"
+    if side:
+        extra+=",plan_id"
+        val+=f",'{identifier}'"
     stage=[f"UPDATE repositories SET post_receive_sequence={seq},contribution_version=contribution_version+1 WHERE id={repo}",
         f"""INSERT INTO {table}{cols}{extra}) SELECT '{identifier}',
-            r.id,r.owner_user_id,FALSE,{seq},'{context}',{reserve},4096,{now},{now},'staged',TRUE{val}
+            r.id,r.owner_user_id,FALSE,{seq},'{context}',{reserve},{limit},{now},{now},'staged',TRUE{val}
             FROM repositories r WHERE r.id={repo}""",
         f"UPDATE post_receive_repo_capacity SET pending=pending+1 WHERE repo_id={repo}",
         f"UPDATE post_receive_push_capacity SET pending=pending+1,bytes=bytes+{reserve} WHERE id={repo%16}"]
-    if side:stage.append(f"INSERT INTO post_receive_plans(push_id,body) VALUES('{identifier}','{encode(plan)}')")
+    if side:stage.insert(1,f"INSERT INTO post_receive_plans(push_id,body) VALUES('{identifier}','{encode({**inv,**plan})}')")
     yield "stage",stage
     yield "publish",[change(f"publication_generation={seq},publication_shared_generation=1","state='staged'")]
     yield "seal",[change(f"accepted='{encode(accepted)}',accepted_at={now},state='ready',next_attempt_at={now}","state='staged'")]
@@ -107,7 +118,8 @@ def batches(seq,repo,label):
     redact=f"context='{encode(clean)}'" if label=="current" else "private_input=NULL"
     yield "redact",[change(f"state='profiles',{redact},attempts=0,error_code=NULL,{release}",f"state='ready' AND lease_token='{prefix}'||id")]
     yield "profiles",[change(claim,"state='profiles' AND lease_token IS NULL")]
-    done=[change(f"state='done',context='{{}}',accepted='[]',reserved_bytes=1,{release}","state='profiles' AND lease_token='claim-'||id")]
+    unlink=",plan_id=NULL" if side else ""
+    done=[change(f"state='done',context='{{}}',accepted='[]',reserved_bytes=1{unlink},{release}","state='profiles' AND lease_token='claim-'||id")]
     if side:done.append(f"DELETE FROM post_receive_plans WHERE push_id='{identifier}' AND EXISTS(SELECT 1 FROM {table} WHERE id='{identifier}' AND state='done')")
     yield "done",done
 
@@ -115,7 +127,7 @@ def observe(run,seq,label,phase):
     side=label in ("detached","large")
     auth="p.private_input" if label!="current" else "NULL"
     payload="s.body" if side else "NULL"
-    join=" LEFT JOIN post_receive_plans s ON s.push_id=p.id" if side else ""
+    join=" LEFT JOIN post_receive_plans s ON s.push_id=p.plan_id" if side else ""
     if side:assert int(run("SELECT count(*) FROM post_receive_plans"))==(64 if phase!="done" and detach(label,seq) else 0)
     if label!="current":
         assert int(run(f"SELECT count(*) FROM {table} WHERE private_input IS NOT NULL"))==(64 if phase in ("seal","retry") else 0)
@@ -190,6 +202,9 @@ def sample(label, url, path, conn):
     run("INSERT INTO post_receive_repo_capacity(repo_id,pending) SELECT id,0 FROM repositories")
     if conn:
         conn.commit()
+    global actor
+    actor=int(run("SELECT id FROM users WHERE username='bench0'"))
+    assert actor>0
     initial = batch([history])
     run("ANALYZE post_receive_pushes")
     if conn:
@@ -207,7 +222,7 @@ def sample(label, url, path, conn):
 
     reads = list(probes)
     fields="p.context,p.accepted"+("" if label=="current" else ",p.private_input")+(",s.body" if split else "")
-    join=" LEFT JOIN post_receive_plans s ON s.push_id=p.id" if split else ""
+    join=" LEFT JOIN post_receive_plans s ON s.push_id=p.plan_id" if split else ""
     reads.append(f"SELECT {fields} FROM {table} p{join} WHERE p.repo_id=37 AND p.sequence=129")
     def plans():
         if postgres:
@@ -218,6 +233,7 @@ def sample(label, url, path, conn):
     assert (record["before"][2] > 0) == split
     record['observed'] = []
     record['live'] = []
+    record['inventory'] = []
     for step in range(1, rounds + 1):
         row = {}
         transactions = [dict(batches(hist + step, repo, label)) for repo in range(1, repos+1)]
@@ -242,7 +258,12 @@ def sample(label, url, path, conn):
             if phase=="seal":
                 record["live"].append(footprint())
             if phase in ("seal", "redact"):
-                assert run("SELECT count(*),sum(CASE WHEN length(oid)=40 THEN 1 ELSE 0 END) FROM post_receive_object_pins") == "256|256"
+                n=widths[step-1]
+                assert run("SELECT count(*),sum(CASE WHEN length(oid)=40 THEN 1 ELSE 0 END) FROM post_receive_object_pins")==f"{64*n}|{64*n}"
+                aggregate="string_agg(oid,',' ORDER BY oid)" if postgres else "group_concat(oid,',')"
+                actual=run(f"SELECT {aggregate} FROM (SELECT oid FROM post_receive_object_pins WHERE repo_id=37 ORDER BY oid LIMIT 513) pins")
+                assert actual==','.join(sorted(documents(hist+step,37)[0]['required_objects']))
+                record['inventory'].append([step,phase,n,hashlib.sha256(actual.encode()).hexdigest()])
                 if step == 1 and phase == "seal":
                     record["plans"] = plans()
         assert min(row.values()) > 0
@@ -283,6 +304,7 @@ def sample(label, url, path, conn):
     batch(stage)
     if split:assert run("SELECT count(*) FROM post_receive_plans")==str(int(detach(label, hist+rounds+1)))
     clear="" if label=="current" else ",private_input=NULL"
+    if split:clear+=",plan_id=NULL"
     cancel=[f"UPDATE {table} SET state='cancelled',context='{{}}',reserved_bytes=1{clear} WHERE repo_id=37 AND state='staged'"]
     if split:cancel.append(f"DELETE FROM post_receive_plans WHERE push_id IN (SELECT id FROM {table} WHERE repo_id=37 AND state='cancelled')")
     batch(cancel)
@@ -291,7 +313,10 @@ def sample(label, url, path, conn):
     assert run("SELECT sum(pending),sum(bytes) FROM post_receive_push_capacity")=="0|0"
     if split:assert run("SELECT count(*) FROM post_receive_plans")=="0"
     batch(dict(batches(hist+rounds+2,37,label))["stage"])
-    if split:assert run("SELECT count(*) FROM post_receive_plans")=="1"
+    if split:
+        assert run("SELECT count(*) FROM post_receive_plans")=="1"
+        assert run(f"SELECT count(*) FROM {table} p JOIN post_receive_plans s ON s.push_id=p.plan_id WHERE p.repo_id=37 AND p.state='staged'")=="1"
+    assert run("SELECT count(*) FROM post_receive_object_pins")=="512"
     run("DELETE FROM repositories WHERE id=37")
     if conn:
         conn.commit()
@@ -300,6 +325,7 @@ def sample(label, url, path, conn):
     if split:assert run("SELECT count(*) FROM post_receive_plans")=="0"
     assert run("SELECT count(*) FROM post_receive_object_pins")=="0"
     assert run("SELECT sum(pending),sum(bytes) FROM post_receive_push_capacity")=="0|0"
+    if conn:assert not run("PRAGMA foreign_key_check") and run("PRAGMA integrity_check(1)")=="ok"
     record["cascade"]=True
     result["samples"].append(record)
     print(label, record["before"], record["after"], record.get("updates"), actual)
