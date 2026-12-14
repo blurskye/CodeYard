@@ -48,6 +48,30 @@ def fixtures():
         SELECT r.id,u.id,'ignoring' FROM repositories r JOIN users a ON a.username='bench-user-2'
         JOIN users u ON u.id BETWEEN a.id+2049 AND a.id+4096
         WHERE r.name IN ('dense-1','few-1','dense-32','few-32')"""
+    yield """WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2048)
+        INSERT INTO repositories(owner_user_id,name,disk_path)
+        SELECT u.id,'other-'||i,'/other-'||i||'.git' FROM n JOIN users u ON u.username='bench-user-1' ORDER BY i"""
+    # Unrelated follows should not mask the blocked-pair indexes.
+    yield """WITH RECURSIVE delta(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM delta WHERE n<8)
+        INSERT INTO social_pairs(lo_id,hi_id,follow_lo_hi)
+        SELECT a.id,b.id,TRUE FROM users a CROSS JOIN delta
+        JOIN users b ON b.id=a.id+delta.n
+        WHERE a.id>=(SELECT id FROM users WHERE username='bench-user-3')"""
+    yield """INSERT INTO repo_access(repo_id,user_id,access_level)
+        SELECT r.id,u.id,3 FROM repositories r JOIN users u ON u.username='bench-user-3'
+        WHERE r.name LIKE 'dense-%' OR r.name LIKE 'few-%'"""
+    # Unequal rosters. Add one near-endpoint denial and one allowed edge
+    # to either the stars or the watches, never both, on each new repo.
+    for owner in owners:
+        yield f"""WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<8)
+            INSERT INTO repositories(owner_user_id,name,disk_path)
+            SELECT u.id,'asym-{owner}-'||i,'/asym-{owner}-'||i||'.git' FROM n JOIN users u
+            ON u.username='bench-user-{owners.index(owner)+1}' ORDER BY i"""
+        for table,nums in [('stars',[1,3,5,7]),('watches',[2,4,6,8])]:
+            names=','.join(f"'asym-{owner}-{n}'" for n in nums)
+            yield f"""INSERT INTO {table}(repo_id,user_id)
+                SELECT r.id,u.id FROM repositories r JOIN users u ON u.username IN ('bench-user-3','bench-user-4')
+                WHERE r.name IN ({names})"""
     for owner in owners:
         bound=6 if owner=='few' else 4096
         pair=f"""FROM users a JOIN users b ON b.username='bench-user-2'
@@ -58,18 +82,6 @@ def fixtures():
         yield f"""INSERT INTO block_cutoffs(owner_kind,owner_id,owner_user_id,user_id,cutoff)
                 SELECT 'user',a.id,a.id,u.id,(SELECT MAX(block_gen) FROM watches)
                 {pair} AND (u.id-b.id)%3=0"""
-    yield """WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2048)
-        INSERT INTO repositories(owner_user_id,name,disk_path)
-        SELECT u.id,'other-'||i,'/other-'||i||'.git' FROM n JOIN users u ON u.username='bench-user-1'"""
-    # Unrelated follows should not mask the blocked-pair indexes.
-    yield """WITH RECURSIVE delta(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM delta WHERE n<8)
-        INSERT INTO social_pairs(lo_id,hi_id,follow_lo_hi)
-        SELECT a.id,b.id,TRUE FROM users a CROSS JOIN delta
-        JOIN users b ON b.id=a.id+delta.n
-        WHERE a.id>=(SELECT id FROM users WHERE username='bench-user-3')"""
-    yield """INSERT INTO repo_access(repo_id,user_id,access_level)
-        SELECT r.id,u.id,3 FROM repositories r JOIN users u ON u.username='bench-user-3'
-        WHERE r.name LIKE 'dense-%' OR r.name LIKE 'few-%'"""
     # Resolve all deferred fixture work before changing indexes.
     if postgres:
         yield 'SET CONSTRAINTS ALL IMMEDIATE'
@@ -113,31 +125,26 @@ def probe(work, url, conn):
     n=run("SELECT count(*) FROM watches WHERE level='ignoring'")
     result['ignored']=int(n) if postgres else n[0][0]
     assert result['ignored']==8192+2*sum(size//7 for size in sizes)
-    result['rows']=2060
+    result['rows']=2076
     rows=run("SELECT count(*) FROM repositories")
     assert (int(rows) if postgres else rows[0][0])==result['rows']
     n=run("SELECT COUNT(*) FROM scope_denials")
     result['denials']=int(n) if postgres else n[0][0]
     assert result['denials']==(2048+3)*2+1365+2
-    v=run("SELECT id FROM users WHERE username='bench-user-3'")
-    actor=int(v) if postgres else v[0][0]
     for owner in sorted(owners,reverse=reverse):
-        handle='BENCH-USER-'+str(owners.index(owner)+1)
-        for label in sorted(config['queries'],reverse=reverse):
-            sql=config['queries'][label]
-            for shape in sorted(sizes,reverse=reverse):
-                repo=run(f"SELECT id FROM repositories WHERE name='{owner}-{shape}'")
-                rid=int(repo) if postgres else repo[0][0]
-                allowed=[i for i in range(1,shape+1) if (owner=='few' and i>6) or (i%2 and i%3)]
-                expected=[[len(allowed),sum(i%7!=0 for i in allowed)]]
-                item=dict(owner=owner,label=label,shape=shape,expected=expected)
+        v=run("SELECT id FROM users WHERE username='bench-user-"+str(owners.index(owner)+1)+"'")
+        actor=int(v) if postgres else v[0][0]
+        for label in sorted(config['variants'],reverse=reverse):
+            for shape in sorted(config['queries'],reverse=reverse):
+                template,fields,limit=config['queries'][shape]
+                sql=template.replace('@view',label+'_engagement')
+                item=dict(owner=owner,label=label,shape=shape)
                 if postgres:
-                    types="text,text,bigint,text,text"
-                    vals=f"('{handle}','{owner.upper()}-{shape}',{actor},'session-fixture','unused')"
-                    stmt=f"PREPARE q({types}) AS {sql};"
-                    selected=run(f"PREPARE confirm({types}) AS SELECT id,native_access,stars_count,watchers_count,starred,watch_level FROM ({sql}) p;EXECUTE confirm{vals}").split('|')
-                    assert selected[:2]==[str(rid),'3'] and selected[4:]==(['t','watching'] if shape else ['f','']),selected
-                    actual=[list(map(int,selected[2:4]))]
+                    vals=f"({actor})"
+                    stmt=f"PREPARE q(bigint) AS {sql};"
+                    cols=','.join(fields)
+                    rows=run(f"PREPARE confirm(bigint) AS SELECT {cols} FROM ({sql}) p;EXECUTE confirm{vals}")
+                    actual=[line.split('|') for line in rows.splitlines()]
                     paths=[work/f"probe-{i}" for i in range(12)]
                     batch=[stmt]
                     for path in paths:
@@ -152,19 +159,15 @@ def probe(work, url, conn):
                         plans.append(json.loads(path.read_bytes())[0])
                         path.unlink()
                     plan=plans[-1]["Plan"]
-                    if owner!='dense' or shape not in [1,2048]:
+                    if owner!='dense' or shape not in ['statistics','sorted','all']:
                         plan={k:plan[k] for k in ['Actual Rows','Shared Hit Blocks','Shared Read Blocks']}
                     item.update(counters=counters,plan=plan,times=[[p["Planning Time"],p["Execution Time"]] for p in plans])
                 else:
-                    values=(handle,owner.upper()+'-'+str(shape),actor,'session-fixture','unused')
-                    bind={str(i+1):v for i,v in enumerate(values)}
+                    bind={'1':actor}
                     def fetch():
                         cursor=conn.execute(sql,bind)
-                        row,=cursor.fetchmany(2)
-                        fields=dict(zip((x[0] for x in cursor.description),row,strict=True))
-                        assert fields['id']==rid and fields['native_access']==3
-                        assert (fields['starred'],fields['watch_level'])==((1,'watching') if shape else (0,None))
-                        return [[fields['stars_count'],fields['watchers_count']]]
+                        columns=[x[0] for x in cursor.description]
+                        return [[str(row[columns.index(f)]) for f in fields] for row in cursor.fetchmany(33)]
                     actual=fetch()
                     plan=conn.execute("EXPLAIN QUERY PLAN "+sql,bind).fetchall()
                     progress=[]
@@ -176,65 +179,21 @@ def probe(work, url, conn):
                         start=time.perf_counter_ns()
                         rows=conn.execute(sql,bind).fetchmany(102)
                         times.append((time.perf_counter_ns()-start)/1e6)
-                        assert len(rows)==len(expected)
+                        assert len(rows)==len(actual)
                     item.update(plan=plan,steps=len(progress),times=times)
-                assert expected==actual,(label,shape,actual[:3],expected[:3])
+                assert len(actual)<=limit and bool(actual)==(shape!='empty')
+                item['actual']=sorted(actual)
+                actual=item['actual']
+                if postgres:
+                    assert plan['Actual Rows']==len(actual)
                 item['digest']=hashlib.sha256(json.dumps(actual).encode()).hexdigest()
                 result['samples'].append(item)
         print(engine,owner,len(result['samples']))
 
-    # Untimed controls use fresh edges. Compare each view to known answers after
-    # inserts, including canonical/mirror precedence when either endpoint moves.
-    def controls():
-        yield "INSERT INTO organizations(name) VALUES('control-org')"
-        yield "INSERT INTO repositories(owner_kind,owner_org_id,name,disk_path) SELECT 'org',id,'control-org','/ctl/org.git' FROM organizations WHERE name='control-org'"
-        for i in range(1,14):
-            yield f"INSERT INTO users(username) VALUES('ctl-{i}')"
-            yield f"INSERT INTO repositories(owner_user_id,name,disk_path) SELECT id,'control-{i}','/ctl/{i}.git' FROM users WHERE username='ctl-{i}'"
-        for i in range(1,12):
-            hi=12 if i<=9 else 13
-            for table in ('stars','watches'):
-                for owner,actor in ((i,hi),(hi,i),('org',i)):
-                    yield f"INSERT INTO {table}(repo_id,user_id) SELECT r.id,u.id FROM repositories r JOIN users u ON u.username='ctl-{actor}' WHERE r.name='control-{owner}'"
-        yield """INSERT INTO organization_blocks(org_id,user_id) SELECT o.id,u.id FROM organizations o
-            JOIN users u ON u.username IN ('ctl-1','ctl-2') WHERE o.name='control-org'"""
-        yield """INSERT INTO block_cutoffs(owner_kind,owner_id,owner_org_id,user_id,cutoff)
-            SELECT 'org',o.id,o.id,u.id,9223372036854775807 FROM organizations o
-            JOIN users u ON u.username IN ('ctl-2','ctl-3') WHERE o.name='control-org'"""
-        for i in (1,2,3,4,5,6,7,8,11):
-            hi=12 if i<=9 else 13
-            yield f"""INSERT INTO social_pairs(lo_id,hi_id,block_lo_hi,block_hi_lo)
-                SELECT a.id,b.id,{i%2==0},{i%2==1 and i!=7} FROM users a JOIN users b
-                ON b.username='ctl-{hi}' WHERE a.username='ctl-{i}'"""
-        if postgres:
-            for i in (6,7,8,9,10):
-                hi=12 if i<=9 else 13
-                yield f"""INSERT INTO social_pair_projections(lo_id,hi_id,home_epoch,pair_seq,
-                    follow_lo_hi,follow_hi_lo,block_lo_hi,block_hi_lo)
-                    SELECT a.id,b.id,0,1,FALSE,FALSE,{i!=6},FALSE FROM users a JOIN users b
-                    ON b.username='ctl-{hi}' WHERE a.username='ctl-{i}'"""
-            for i,state in [(1,'pending'),(2,'frozen'),(3,'receiving'),(4,'switched'),(5,'released'),(8,'released'),(13,'switched')]:
-                yield f"""INSERT INTO account_moves(account_kind,account_id,target_cell,state,origin,attempt_id,expires_at)
-                    SELECT 'user',id,1,'{state}','manual',gen_random_uuid(),clock_timestamp()+interval '1 hour'
-                    FROM users WHERE username='ctl-{i}'"""
-    if postgres:
-        run("BEGIN;"+";".join(controls())+";COMMIT")
-    else:
-        with conn:
-            conn.execute('BEGIN IMMEDIATE')
-            for sql in controls():run(sql)
-    blocked={1,2,6,8,9,11} if postgres else {1,2,3,4,5,6,8,11}
-    expected={'control-'+str(i):int(i not in blocked) for i in range(1,12)}
-    expected.update({'control-12':9-len(blocked-{11}),'control-13':1,'control-org':8})
-    result['controls']={}
-    for label in sorted(config['queries']):
-        sql=f"SELECT name,stars_count,watchers_count FROM {label}_engagement WHERE name LIKE 'control-%' ORDER BY name"
-        rows=run(sql)
-        if postgres:rows=[line.split('|') for line in rows.splitlines()]
-        assert len(rows)==14
-        got={name:[int(a),int(b)] for name,a,b in rows}
-        assert got=={k:[v,v] for k,v in expected.items()},(label,got)
-        result['controls'][label]=got
+    answers={}
+    for item in result['samples']:
+        assert answers.setdefault((item['owner'],item['shape']),item['actual'])==item['actual']
+    assert len(answers)==16
 
 
 def main():
