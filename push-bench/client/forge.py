@@ -100,6 +100,20 @@ def browse(page, fixture, i):
     response = page.goto(url, wait_until="load")
     if not response or response.status != 200 or response.url != url:
         status = response.status if response else 0
+        reason = "other"
+        if status == 503:
+            # Only classify the page. Never return the body or URL in artifacts.
+            try:
+                text = page.locator("body").inner_text(timeout=1500).lower()
+                reason = next((phrase for phrase in (
+                    "storage node unavailable", "git storage is temporarily unavailable",
+                    "repository storage is unavailable", "session authority is temporarily unavailable",
+                    "the service is temporarily unavailable", "repository storage unavailable",
+                    "repository is temporarily unavailable", "service unavailable",
+                ) if phrase in text), reason)
+            except Exception:
+                reason = "unreadable"
+        data["document_failures"].append([data["stage"], i, label, status, reason])
         raise bench.BenchError(f"{label} HTTP {status} document mismatch")
     assert repo in page.locator("body").inner_text()
     timing = page.evaluate("""() => {
@@ -213,7 +227,7 @@ def verify(client, anchor, receipts, folder):
         return tip
 
 
-def window(fixture, pages, io, run, folder, tips, attempts, name, count, web, seconds):
+def window(profile, fixture, pages, io, run, folder, tips, attempts, name, count, web, seconds):
     stage(name)
     clients = []
     for idx in range(count):
@@ -230,6 +244,8 @@ def window(fixture, pages, io, run, folder, tips, attempts, name, count, web, se
     local_attempts = {}
     throttle = name == "offered11"
     errors = row["faults"]
+
+    profile.start(name)
 
     def start():
         nonlocal begin, end
@@ -305,6 +321,7 @@ def window(fixture, pages, io, run, folder, tips, attempts, name, count, web, se
     row["events"] = [len(group) for group in accepted]
     row["drain"] = settle(io, run)
     row["wall"] = clock()-begin
+    profile.end()
     attempts.update(local_attempts)
     row["writes"] = ledger(io, fixture.work, attempts)
     row["creates"] = len(local_attempts)
@@ -344,7 +361,94 @@ def window(fixture, pages, io, run, folder, tips, attempts, name, count, web, se
           row["browser"], row["api"], errors[:4], flush=True)
 
 
+# The observer uses a separate database on this disposable cluster. Neither
+# observer statements nor their plans enter the application's per-database totals.
+class Profile:
+    def __init__(self, pid, io):
+        self.pid = pid
+        self.postmaster = getattr(io, "postmaster", None)
+        self.monitor = None
+        if io.url:
+            url = os.environ["GITSERV_TEST_DATABASE_URL"]
+            self.monitor = bench.Postgres(url)
+            assert bench.owned_postgres(self.monitor, url) == (io.pgdata, io.postmaster, io.identity)
+            self.db = bench.plan_query(io.pg, "SELECT oid FROM pg_database WHERE datname=current_database()")
+            assert re.fullmatch("[1-9][0-9]{0,9}", self.db)
+            other = bench.plan_query(self.monitor, "SELECT oid FROM pg_database WHERE datname=current_database()")
+            assert other != self.db
+            bench.plan_query(self.monitor, "CREATE EXTENSION pg_stat_statements SCHEMA public")
+            data["observer"] = bench.plan_query(self.monitor, """
+                SELECT current_setting('pg_stat_statements.track_planning'),
+                       current_setting('pg_stat_statements.track'),
+                       current_setting('plan_cache_mode'), current_setting('jit')""")
+            assert data["observer"] == "on|top|auto|off"
+        data["hz"] = os.sysconf("SC_CLK_TCK")
+        data["profiles"] = []
+
+    def start(self, name):
+        if self.monitor:
+            bench.plan_query(self.monitor, f"SELECT public.pg_stat_statements_reset(0::oid,{self.db}::oid,0::bigint)")
+        self.row = dict(name=name, before=bench.observe(self.pid, self.postmaster))
+        data["profiles"].append(self.row)
+
+    def end(self):
+        self.row["after"] = bench.observe(self.pid, self.postmaster)
+        if self.monitor:
+            self.row["stats"] = self.stats()
+
+    def stats(self):
+        # Fixed labels only. Keep query contents, parameters and credentials
+        # inside the disposable database. Tags can overlap; totals count once.
+        tags = {
+            "page": "as personal_fork", "scope": "live_repo_access",
+            "badge": "notifications", "inbox": "notification_inbox",
+            "session": "sessions", "actor": "users", "repo": "repositories",
+            "org": "org_saml", "issue": "issues", "push": "post_receive",
+            "share": "for share", "update": "for update", "key": "for key share",
+            "lease": "repository_home", "access": "repo_access", "tip": "repository_default_tips",
+            "gitea_repo": "repository", "gitea_user": "user", "gitea_issue": "issue",
+            "gitea_notices": "notification", "settings": "settings", "token": "token_hash",
+        }
+        mask = ",".join(f"CASE WHEN position('{needle}' in q)>0 THEN '{label}' END"
+                        for label, needle in tags.items())
+        fields = "calls plans total_plan_time total_exec_time generic_plan_calls custom_plan_calls wal_bytes shared_blks_read".split()
+        cols = ",".join(fields)
+        totals = ",".join("sum("+key+")" for key in fields)
+        raw = bench.plan_query(self.monitor, f"""
+          WITH s AS MATERIALIZED (
+             SELECT queryid,lower(query) AS q,{cols}
+             FROM public.pg_stat_statements
+             WHERE dbid={self.db}::oid AND toplevel AND (calls>0 OR plans>0)
+          ), ranked AS (
+             SELECT * FROM s ORDER BY total_plan_time+total_exec_time DESC,queryid LIMIT 48
+          )
+          SELECT json_build_object(
+             'total',(SELECT json_build_array({totals}) FROM s),
+             'entries',(SELECT count(*) FROM s),
+             'lost',(SELECT dealloc FROM public.pg_stat_statements_info),
+             'top',(SELECT json_agg(json_build_array(queryid::text,length(q),
+                        array_remove(ARRAY[{mask}],NULL),{cols})
+                        ORDER BY total_plan_time+total_exec_time DESC,queryid) FROM ranked))
+        """)
+        return json.loads(raw)
+
+
+def routes(profile, fixture, pages, phase):
+    # Same users and eight private repositories per route. No other scheduled
+    # operations. Background work and browser subrequests are included.
+    for route in range(5):
+        label = documents(fixture, route)[0]
+        stage(phase + "-" + label)
+        profile.start(data["stage"])
+        profile.row["pages"] = [browse(pages[n % 3], fixture, n*5 + route) for n in range(8)]
+        profile.end()
+        checkpoint()
+
+
+
 def main():
+    data["document_failures"] = []
+    assert os.environ["SUITE"] == "profile" and not ci
     args = bench.parse_args()
     assert len(os.sched_getaffinity(0)) == 4 and args.repositories == 8 and args.users == 3
     assert args.transport == [wire] and args.replay_workers is None
@@ -386,16 +490,29 @@ def main():
                     for i in range(5):
                         stage("warm-" + str(i))
                         browse(pages[i%3], fixture, i)
-                    cases = [("web", 0, True, 45), ("push1", 1, False, 30), ("push2", 2, False, 30),
-                             ("push8", 8, False, 60), ("mixed1", 1, True, 45), ("mixed2", 2, True, 45),
-                             ("mixed8", 8, True, 180), ("offered11", 8, True, 180)]
-                    if smoke:
-                        cases = [("mixed2", 2, True, 12)]
-                    elif ci:
-                        cases = cases[-2:]
-                    for name, count, web, seconds in cases:
+                    profile = Profile(pid, io)
+                    raw = []
+                    for signed_in in pages:
+                        context = browser.new_context(service_workers="block", java_script_enabled=False,
+                                                      storage_state=signed_in.context.storage_state())
+                        context.set_default_timeout(20000)
+                        raw.append(context.new_page())
+                    for i in range(5):
+                        stage("raw-warm-" + str(i))
+                        browse(raw[i%3], fixture, i)
+                    controls = [(pages, "chrome"), (raw, "nojs")]
+                    if os.environ["DB_ORDER"] == "reverse":
+                        controls.reverse()
+                    for group, label in controls:
+                        routes(profile, fixture, group, label)
+                    for group in raw:
+                        group.context.close()
+                    for name, count, web, seconds in [
+                        ("push8", 8, False, 60), ("mixed2", 2, True, 45), ("mixed8", 8, True, 60)
+                    ]:
                         with tempfile.TemporaryDirectory(dir=work) as folder:
-                            window(fixture, pages, io, run, Path(folder), tips, attempts, name, count, web, seconds)
+                            window(profile, fixture, pages, io, run, Path(folder), tips, attempts, name, count, web, seconds)
+                    routes(profile, fixture, pages, "after")
                 finally:
                     browser.close()
     stage("complete")

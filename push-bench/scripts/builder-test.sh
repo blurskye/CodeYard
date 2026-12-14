@@ -45,7 +45,7 @@ rm -- "$pg/password"
 port=${PG_PORT:-$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')}
 [[ $port =~ ^[1-9][0-9]*$ && ${#port} -le 5 && $port -le 65535 ]] || { echo 'Invalid PostgreSQL port.' >&2; exit 2; }
 export GITSERV_TEST_POSTGRES_DATA="$pg/data"
-export GITSERV_TEST_POSTGRES_OPTIONS="-h 127.0.0.1 -p $port -k $pg -c max_connections=$connections -c max_locks_per_transaction=512"
+export GITSERV_TEST_POSTGRES_OPTIONS="-h 127.0.0.1 -p $port -k $pg -c max_connections=$connections -c max_locks_per_transaction=512 -c shared_preload_libraries=pg_stat_statements -c pg_stat_statements.track_planning=on -c pg_stat_statements.track=top -c pg_stat_statements.save=off"
 start_attempted=1
 timeout --kill-after=5 65 pg_ctl -D "$pg/data" -l "${CODEYARD_STOCK_POSTGRES_LOG:-$pg/log}" -w -t 60 \
     -o "$GITSERV_TEST_POSTGRES_OPTIONS" start >/dev/null

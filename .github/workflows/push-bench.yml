@@ -1,7 +1,7 @@
-name: Compare signed-in web and Git workloads on Codeyard and Gitea
+name: Profile signed-in document costs on Codeyard and Gitea
 on:
   push:
-    branches: [codeyard-forge-bench]
+    branches: [codeyard-route-bench]
 
 permissions:
   contents: read
@@ -13,15 +13,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        order: [forward, reverse, workflows]
+        order: [forward, reverse]
         engine: [sqlite, postgres]
-        first: [http, ssh]
+        first: [http]
     env:
       PG_MAJOR: "19"
       FIRST: ${{ matrix.first }}
       LAYOUT: isolated
       ENGINE: ${{ matrix.engine }}
-      SUITE: full
+      SUITE: profile
       DB_ORDER: ${{ matrix.order }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -70,7 +70,6 @@ jobs:
           case "$DB_ORDER" in
             forward) builds=(codeyard gitea) ;;
             reverse) builds=(gitea codeyard) ;;
-            workflows) builds=(workflows) ;;
             *) exit 2 ;;
           esac
           status=0
