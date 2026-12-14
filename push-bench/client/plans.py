@@ -56,11 +56,6 @@ probes = ["SELECT count(*) FROM post_receive_pushes WHERE repo_id=37",
 # preceding occurrence's new tip; other retained refs are unchanged.
 widths=(4,4,32,32,128,128,512,512)
 
-def detach(label, seq, repo=37):
-    if label!="large":return label=="detached"
-    inv,plan,_,_=documents(seq,repo)
-    return len(encode({**inv,**plan}))>4096
-
 def documents(seq,repo):
     def oid(k):return hashlib.sha256(f"{repo}/{k}".encode()).hexdigest()[:40]
     n=widths[min(seq-hist-1,7)]
@@ -79,27 +74,20 @@ def encode(doc):return json.dumps(doc,separators=(',',':'),sort_keys=True)
 
 def batches(seq,repo,label):
     inv,plan,private,accepted=documents(seq,repo)
-    side=detach(label,seq,repo)
-    clean={} if side else {**inv,**plan}
-    context=encode({**clean,**private} if label=="current" else clean)
+    clean={**inv,**plan}
+    context=encode({**clean,**private})
     limit=len(encode(accepted))
-    reserve=limit+len(encode({**inv,**plan,**private})) + (3 if side else int(label!="current"))
+    reserve=limit+len(encode({**inv,**plan,**private}))
     assert reserve<40000
     identifier=f"10000000-0{seq}-4000-8000-{repo:012}"
     selection=f" WHERE id='{identifier}' AND sequence={seq}"
     def change(assign,condition):return f"UPDATE {table} SET {assign}{selection} AND {condition}"
-    extra="" if label=="current" else ",private_input"
-    val="" if label=="current" else f",'{encode(private)}'"
-    if side:
-        extra+=",plan_id"
-        val+=f",'{identifier}'"
     stage=[f"UPDATE repositories SET post_receive_sequence={seq},contribution_version=contribution_version+1 WHERE id={repo}",
-        f"""INSERT INTO {table}{cols}{extra}) SELECT '{identifier}',
-            r.id,r.owner_user_id,FALSE,{seq},'{context}',{reserve},{limit},{now},{now},'staged',TRUE{val}
+        f"""INSERT INTO {table}{cols}) SELECT '{identifier}',
+            r.id,r.owner_user_id,FALSE,{seq},'{context}',{reserve},{limit},{now},{now},'staged',TRUE
             FROM repositories r WHERE r.id={repo}""",
         f"UPDATE post_receive_repo_capacity SET pending=pending+1 WHERE repo_id={repo}",
         f"UPDATE post_receive_push_capacity SET pending=pending+1,bytes=bytes+{reserve} WHERE id={repo%16}"]
-    if side:stage.insert(1,f"INSERT INTO post_receive_plans(push_id,body) VALUES('{identifier}','{encode({**inv,**plan})}')")
     yield "stage",stage
     yield "publish",[change(f"publication_generation={seq},publication_shared_generation=1","state='staged'")]
     yield "seal",[change(f"accepted='{encode(accepted)}',accepted_at={now},state='ready',next_attempt_at={now}","state='staged'")]
@@ -115,27 +103,15 @@ def batches(seq,repo,label):
             INSERT INTO post_receive_effects(push_id,repo_id,kind,subject,created_at)
             SELECT p.id,p.repo_id,'step-'||i,'repository',{now}
             FROM {table} p CROSS JOIN n WHERE p.repo_id={repo} AND p.sequence={seq} AND p.state='ready'"""]
-    redact=f"context='{encode(clean)}'" if label=="current" else "private_input=NULL"
+    redact=f"context='{encode(clean)}'"
     yield "redact",[change(f"state='profiles',{redact},attempts=0,error_code=NULL,{release}",f"state='ready' AND lease_token='{prefix}'||id")]
     yield "profiles",[change(claim,"state='profiles' AND lease_token IS NULL")]
-    unlink=",plan_id=NULL" if side else ""
-    done=[change(f"state='done',context='{{}}',accepted='[]',reserved_bytes=1{unlink},{release}","state='profiles' AND lease_token='claim-'||id")]
-    if side:done.append(f"DELETE FROM post_receive_plans WHERE push_id='{identifier}' AND EXISTS(SELECT 1 FROM {table} WHERE id='{identifier}' AND state='done')")
+    done=[change(f"state='done',context='{{}}',accepted='[]',reserved_bytes=1,{release}","state='profiles' AND lease_token='claim-'||id")]
     yield "done",done
 
 def observe(run,seq,label,phase):
-    side=label in ("detached","large")
-    auth="p.private_input" if label!="current" else "NULL"
-    payload="s.body" if side else "NULL"
-    join=" LEFT JOIN post_receive_plans s ON s.push_id=p.plan_id" if side else ""
-    if side:assert int(run("SELECT count(*) FROM post_receive_plans"))==(64 if phase!="done" and detach(label,seq) else 0)
-    if label!="current":
-        assert int(run(f"SELECT count(*) FROM {table} WHERE private_input IS NOT NULL"))==(64 if phase in ("seal","retry") else 0)
-    context,private,body,sealed=run(f"""SELECT p.context,COALESCE({auth},'{{}}'),COALESCE({payload},'{{}}'),p.accepted
-        FROM {table} p{join} WHERE p.repo_id=37 AND p.sequence={seq}""").split('|')
-    sections=list(map(json.loads,[context,private,body]))
-    doc={k:v for section in sections for k,v in section.items()}
-    assert sum(map(len,sections))==len(doc)
+    context,sealed=run(f"SELECT context,accepted FROM {table} WHERE repo_id=37 AND sequence={seq}").split('|')
+    doc=json.loads(context)
     inv,plan,credentials,accepted=documents(seq,37)
     expected={**inv,**plan,**credentials}
     if phase=="redact":expected={**inv,**plan}
@@ -210,27 +186,26 @@ def sample(label, url, path, conn):
     if conn:
         conn.commit()
 
-    split = label in ("detached", "large")
+    compact=label.startswith("bytes")
+    size=20 if compact else 40
+    decode=("encode(oid,'hex')" if postgres else "lower(hex(oid))") if compact else "oid"
     def footprint():
         if postgres:
-            return list(map(int, run(f"""SELECT pg_table_size('{table}'),pg_indexes_size('{table}'),
-                COALESCE(pg_total_relation_size(to_regclass('post_receive_plans')),0)""").split("|")))
-        return list(map(int, run(f"""SELECT sum(pgsize) FILTER (WHERE name='{table}'),
-             sum(pgsize) FILTER (WHERE name<>'{table}' AND name NOT LIKE '%post_receive_plans%'),
-             COALESCE(sum(pgsize) FILTER (WHERE name LIKE '%post_receive_plans%'),0) FROM dbstat
-             WHERE name IN (SELECT name FROM sqlite_master WHERE tbl_name IN ('{table}','post_receive_plans'))""").split("|")))
+            return list(map(int,run("""SELECT pg_table_size('post_receive_object_pins'),
+                pg_indexes_size('post_receive_object_pins')""").split("|")))
+        return list(map(int,run("""SELECT sum(pgsize) FILTER(WHERE name='post_receive_object_pins'),
+            sum(pgsize) FILTER(WHERE name<>'post_receive_object_pins') FROM dbstat
+            WHERE name IN (SELECT name FROM sqlite_master WHERE tbl_name='post_receive_object_pins')""").split("|")))
 
-    reads = list(probes)
-    fields="p.context,p.accepted"+("" if label=="current" else ",p.private_input")+(",s.body" if split else "")
-    join=" LEFT JOIN post_receive_plans s ON s.push_id=p.plan_id" if split else ""
-    reads.append(f"SELECT {fields} FROM {table} p{join} WHERE p.repo_id=37 AND p.sequence=129")
+    reads=list(probes[:3])+[f"SELECT {decode} FROM post_receive_object_pins WHERE repo_id=37 ORDER BY oid,sequence LIMIT 4097",
+        f"SELECT {decode} FROM (SELECT DISTINCT oid FROM post_receive_object_pins WHERE repo_id=37 ORDER BY oid LIMIT 70001) t ORDER BY oid",
+        f"SELECT {decode} FROM post_receive_object_pins WHERE repo_id=37 AND sequence=129"]
     def plans():
         if postgres:
             return [json.loads(run("EXPLAIN (ANALYZE,BUFFERS,TIMING OFF,FORMAT JSON) " + sql))[0] for sql in reads]
         return [conn.execute("EXPLAIN QUERY PLAN " + sql).fetchall() for sql in reads]
 
     record = dict(variant=label, version=version, history=initial, before=footprint(), wal=[])
-    assert (record["before"][2] > 0) == split
     record['observed'] = []
     record['live'] = []
     record['inventory'] = []
@@ -259,9 +234,9 @@ def sample(label, url, path, conn):
                 record["live"].append(footprint())
             if phase in ("seal", "redact"):
                 n=widths[step-1]
-                assert run("SELECT count(*),sum(CASE WHEN length(oid)=40 THEN 1 ELSE 0 END) FROM post_receive_object_pins")==f"{64*n}|{64*n}"
+                assert run(f"SELECT count(*),sum(CASE WHEN length(oid)={size} THEN 1 ELSE 0 END) FROM post_receive_object_pins")==f"{64*n}|{64*n}"
                 aggregate="string_agg(oid,',' ORDER BY oid)" if postgres else "group_concat(oid,',')"
-                actual=run(f"SELECT {aggregate} FROM (SELECT oid FROM post_receive_object_pins WHERE repo_id=37 ORDER BY oid LIMIT 513) pins")
+                actual=run(f"SELECT {aggregate} FROM (SELECT {decode} AS oid FROM post_receive_object_pins p WHERE repo_id=37 ORDER BY p.oid LIMIT 513) pins")
                 assert actual==','.join(sorted(documents(hist+step,37)[0]['required_objects']))
                 record['inventory'].append([step,phase,n,hashlib.sha256(actual.encode()).hexdigest()])
                 if step == 1 and phase == "seal":
@@ -286,47 +261,68 @@ def sample(label, url, path, conn):
         for sql in stage:conn.execute(sql)
         conn.rollback()
     assert run(check)==before
-    if split:assert run("SELECT count(*) FROM post_receive_plans")=="0"
     record["rollback"]=True
     # Exercise both changed projections and invalid-inventory handling.
     def pins(body, want):
         run(f"UPDATE {table} SET state='profiles',context='{body}' WHERE repo_id=37 AND sequence=129")
-        assert run("SELECT oid FROM post_receive_object_pins WHERE repo_id=37 AND sequence=129") == want
+        assert run(f"SELECT {decode} FROM post_receive_object_pins WHERE repo_id=37 AND sequence=129") == want
         assert run("SELECT count(*) FROM post_receive_object_pins WHERE repo_id=37 AND sequence=129")=="1"
         run(f"UPDATE {table} SET state='done',context='{{}}' WHERE repo_id=37 AND sequence=129")
     for objects, want in [(['a'*40],'a'*40), (['b'*40],'b'*40), (json.dumps(['a'*40],separators=(',',':')), ''), (False, ''), ([None], '')]:
         before=json.dumps(dict(required_objects=['a'*40], credential='fixture'),separators=(',',':'))
         run(f"UPDATE {table} SET state='ready',context='{before}' WHERE repo_id=37 AND sequence=129")
         pins(json.dumps(dict(required_objects=objects)),want)
+    pins(json.dumps(dict(required_objects=['Ab'*20,'ab'*20])),'ab'*20)
+    if compact:
+        for bad in ['0'*40,'z'*40,'f'*39+' ','f'*39+'\x00','é'*20,'A'*39,'f'*41]:
+            if postgres and '\x00' in bad:continue  # jsonb rejects this document before projection
+            pins(json.dumps(dict(required_objects=[bad])),'')
     if conn:conn.commit()
     # Cancel one unsealed occurrence and cascade-delete another while live.
     stage=dict(batches(hist+rounds+1,37,label))["stage"]
     batch(stage)
-    if split:assert run("SELECT count(*) FROM post_receive_plans")==str(int(detach(label, hist+rounds+1)))
-    clear="" if label=="current" else ",private_input=NULL"
-    if split:clear+=",plan_id=NULL"
-    cancel=[f"UPDATE {table} SET state='cancelled',context='{{}}',reserved_bytes=1{clear} WHERE repo_id=37 AND state='staged'"]
-    if split:cancel.append(f"DELETE FROM post_receive_plans WHERE push_id IN (SELECT id FROM {table} WHERE repo_id=37 AND state='cancelled')")
+    cancel=[f"UPDATE {table} SET state='cancelled',context='{{}}',reserved_bytes=1 WHERE repo_id=37 AND state='staged'"]
     batch(cancel)
     assert run("SELECT count(*) FROM post_receive_object_pins")=="0"
     assert run("SELECT sum(pending) FROM post_receive_repo_capacity")=="0"
     assert run("SELECT sum(pending),sum(bytes) FROM post_receive_push_capacity")=="0|0"
-    if split:assert run("SELECT count(*) FROM post_receive_plans")=="0"
     batch(dict(batches(hist+rounds+2,37,label))["stage"])
-    if split:
-        assert run("SELECT count(*) FROM post_receive_plans")=="1"
-        assert run(f"SELECT count(*) FROM {table} p JOIN post_receive_plans s ON s.push_id=p.plan_id WHERE p.repo_id=37 AND p.state='staged'")=="1"
     assert run("SELECT count(*) FROM post_receive_object_pins")=="512"
     run("DELETE FROM repositories WHERE id=37")
     if conn:
         conn.commit()
     assert run("SELECT count(*) FROM post_receive_pushes WHERE repo_id=37") == "0"
     assert run("SELECT count(*) FROM post_receive_effects WHERE repo_id=37") == "0"
-    if split:assert run("SELECT count(*) FROM post_receive_plans")=="0"
     assert run("SELECT count(*) FROM post_receive_object_pins")=="0"
     assert run("SELECT sum(pending),sum(bytes) FROM post_receive_push_capacity")=="0|0"
     if conn:assert not run("PRAGMA foreign_key_check") and run("PRAGMA integrity_check(1)")=="ok"
     record["cascade"]=True
+    # A backlog of eight overlapping active receipts on one repository.
+    # Check that LFS keeps multiplicity while backup/copy sees distinct OIDs.
+    held=[]
+    for seq in range(hist+rounds+1,hist+rounds+9):
+        tx=dict(batches(seq,38,label))
+        held.append([batch(tx[k]) for k in ('stage','publish','seal')])
+    run("ANALYZE post_receive_object_pins")
+    if conn:conn.commit()
+    expected=sorted(x for seq in range(137,145) for x in documents(seq,38)[0]["required_objects"])
+    assert len(expected)==4096 and len(set(expected))==519
+    assert run("SELECT count(*),count(DISTINCT oid) FROM post_receive_object_pins WHERE repo_id=38")=="4096|519"
+    reads=[q.replace("repo_id=37","repo_id=38").replace("sequence=129","sequence=144") for q in reads[3:]]
+    for query,oids in zip(reads[:2],[expected,sorted(set(expected))]):
+        if postgres:
+            # The fixture subprocess retains only its final 64 KiB.
+            values=[]
+            for offset in range(0,len(oids)+1,1024):
+                values.extend(run(f"SELECT * FROM ({query}) q LIMIT 1024 OFFSET {offset}").splitlines())
+        else:
+            values=[r[0] for r in conn.execute(query).fetchmany(4097)]
+        assert values==oids
+    record["overlap"]=[held,plans(),footprint(),hashlib.sha256(','.join(expected).encode()).hexdigest()]
+    run("DELETE FROM repositories WHERE id=38")
+    if conn:conn.commit()
+    assert run("SELECT count(*) FROM post_receive_object_pins")=="0"
+    assert run("SELECT sum(pending),sum(bytes) FROM post_receive_push_capacity")=="0|0"
     result["samples"].append(record)
     print(label, record["before"], record["after"], record.get("updates"), actual)
 
