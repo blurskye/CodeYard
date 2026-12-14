@@ -50,23 +50,26 @@ probes = ["SELECT count(*) FROM post_receive_pushes WHERE repo_id=37",
           "SELECT oid FROM post_receive_object_pins WHERE repo_id=37 ORDER BY oid,sequence LIMIT 4097"]
 
 
-def batches(seq):
+def batches(seq, repo):
     def oid(k):
-        return hashlib.sha256(f"{seq}/{k}".encode()).hexdigest()[:40]
+        return hashlib.sha256(f"{seq}/{repo}/{k}".encode()).hexdigest()[:40]
     inv = {"required_objects": [oid(i) for i in range(4)]}
-    context = json.dumps(dict(inv, receive="".join(oid(i) for i in range(4, 28))))
+    width = (12, 24, 80, 320)[(seq - hist - 1) // 2]
+    clean = dict(inv, receive="".join(oid(i) for i in range(4, 4+width)))
+    context = json.dumps(dict(clean, credential={"subject": "fixture", "salt": oid(500)}))
+    assert len(context) <= 16000
     body = json.dumps([dict(reference="refs/heads/main", old=oid(1), new=oid(2))])
     tail = "right('000000000000'||r.id,12)" if postgres else "substr('000000000000'||r.id,-12)"
-    selection = f" WHERE id IN (SELECT '10000000-0{seq}-4000-8000-'||{tail} FROM repositories r) AND sequence={seq}"
+    selection = f" WHERE id IN (SELECT '10000000-0{seq}-4000-8000-'||{tail} FROM repositories r WHERE r.id={repo}) AND sequence={seq}"
     def change(assign, condition):
         return f"UPDATE {table} SET {assign}{selection} AND {condition}"
     yield "stage", [
-        f"UPDATE repositories SET post_receive_sequence={seq},contribution_version=contribution_version+1",
+        f"UPDATE repositories SET post_receive_sequence={seq},contribution_version=contribution_version+1 WHERE id={repo}",
         f"""INSERT INTO {table}{cols}) SELECT '10000000-0{seq}-4000-8000-'||{tail},
-            r.id,r.owner_user_id,FALSE,{seq},'{context}',8192,4096,{now},{now},'staged',TRUE
-            FROM repositories r ORDER BY r.id""",
-        "UPDATE post_receive_repo_capacity SET pending=pending+1",
-        "UPDATE post_receive_push_capacity SET pending=pending+4,bytes=bytes+32768"]
+            r.id,r.owner_user_id,FALSE,{seq},'{context}',20480,4096,{now},{now},'staged',TRUE
+            FROM repositories r WHERE r.id={repo}""",
+        f"UPDATE post_receive_repo_capacity SET pending=pending+1 WHERE repo_id={repo}",
+        f"UPDATE post_receive_push_capacity SET pending=pending+1,bytes=bytes+20480 WHERE id={repo%16}"]
     yield "publish", [change(f"publication_generation={seq},publication_shared_generation=1", "state='staged'")]
     yield "seal", [change(f"accepted='{body}',accepted_at={now},state='ready',next_attempt_at={now}", "state='staged'")]
     claim = f"attempts=attempts+1,lease_token='claim-'||id,lease_until='2026-08-01T10:05:00.000000Z'"
@@ -74,9 +77,9 @@ def batches(seq):
     yield "effects", [f"""WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<15)
             INSERT INTO post_receive_effects(push_id,repo_id,kind,subject,created_at)
             SELECT p.id,p.repo_id,'step-'||i,'repository',{now}
-            FROM {table} p CROSS JOIN n WHERE p.sequence={seq} AND p.state='ready'"""]
+            FROM {table} p CROSS JOIN n WHERE p.repo_id={repo} AND p.sequence={seq} AND p.state='ready'"""]
     release = f"lease_token=NULL,lease_until=NULL,next_attempt_at={now}"
-    yield "redact", [change(f"state='profiles',context='{json.dumps(inv)}',attempts=0,{release}",
+    yield "redact", [change(f"state='profiles',context='{json.dumps(clean)}',attempts=0,{release}",
                             "state='ready' AND lease_token='claim-'||id")]
     yield "profiles", [change(claim, "state='profiles' AND lease_token IS NULL")]
     yield "done", [change(f"state='done',context='{{}}',accepted='[]',reserved_bytes=1,{release}",
@@ -165,19 +168,27 @@ def sample(label, url, path, conn):
     assert (record["before"][2] > 0) == (label == "baseline")
     for step in range(1, rounds + 1):
         row = {}
-        for phase, stmts in batches(hist + step):
-            row[phase] = batch(stmts)
+        transactions = [dict(batches(hist + step, repo)) for repo in range(1, repos+1)]
+        for phase in transactions[0]:
+            if postgres:
+                stats = "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(),'0/0')"
+                sql = "".join("BEGIN;" + ";".join(t[phase]) + ";COMMIT;\n" for t in transactions)
+                a,b = map(int, run(stats + ";\n" + sql + stats).splitlines())
+                row[phase] = b-a
+            else:
+                row[phase] = sum(batch(t[phase]) for t in transactions)
             expected = {"stage": "state='staged'", "publish": "publication_generation IS NOT NULL",
                         "seal": "state='ready' AND accepted IS NOT NULL", "claim": "state='ready' AND lease_token IS NOT NULL",
                         "effects": "state='ready'", "redact": "state='profiles' AND lease_token IS NULL AND attempts=0",
                         "profiles": "state='profiles' AND lease_token IS NOT NULL AND attempts=1",
                         "done": "state='done' AND lease_token IS NULL AND attempts=1"}
             assert run(f"SELECT count(*) FROM {table} WHERE sequence={hist + step} AND {expected[phase]}") == "64"
-            if phase == "seal":
+            if phase in ("seal", "redact"):
                 assert run("SELECT count(*),sum(CASE WHEN length(oid)=40 THEN 1 ELSE 0 END) FROM post_receive_object_pins") == "256|256"
-                if step == 1:
+                if step == 1 and phase == "seal":
                     record["plans"] = plans()
         assert min(row.values()) > 0
+        assert run("SELECT count(*) FROM post_receive_push_capacity WHERE pending<>0 OR bytes<>0")=="0"
         actual = list(map(int, run(check).split("|")))
         assert actual == [(hist + step) * repos, 0, 0, 0, 0, 15 * step * repos, 0], actual
         record["wal"].append(row)
@@ -186,6 +197,16 @@ def sample(label, url, path, conn):
         record["updates"] = list(map(int, run("SELECT n_tup_upd,n_tup_hot_upd,n_tup_newpage_upd FROM pg_stat_user_tables WHERE relname='post_receive_pushes'").split("|")))
     else:
         assert not run("PRAGMA foreign_key_check") and run("PRAGMA integrity_check(1)") == "ok"
+    # Exercise both changed projections and invalid-inventory handling.
+    def pins(body, want):
+        run(f"UPDATE {table} SET state='profiles',context='{body}' WHERE repo_id=37 AND sequence=129")
+        assert run("SELECT oid FROM post_receive_object_pins WHERE repo_id=37 AND sequence=129") == want
+        assert run("SELECT count(*) FROM post_receive_object_pins WHERE repo_id=37 AND sequence=129")=="1"
+        run(f"UPDATE {table} SET state='done',context='{{}}' WHERE repo_id=37 AND sequence=129")
+    for objects, want in [(['a'*40],'a'*40), (['b'*40],'b'*40), (json.dumps(['a'*40],separators=(',',':')), ''), (False, ''), ([None], '')]:
+        before=json.dumps(dict(required_objects=['a'*40], credential='fixture'),separators=(',',':'))
+        run(f"UPDATE {table} SET state='ready',context='{before}' WHERE repo_id=37 AND sequence=129")
+        pins(json.dumps(dict(required_objects=objects)),want)
     run("DELETE FROM repositories WHERE id=37")
     if conn:
         conn.commit()
