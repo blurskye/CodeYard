@@ -9,6 +9,7 @@ import sqlite3
 import struct
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench
@@ -182,6 +183,11 @@ def sample(label, url, path, conn):
     actor=int(run("SELECT id FROM users WHERE username='bench0'"))
     assert actor>0
     initial = batch([history])
+    run("INSERT INTO lfs_inventory_epochs(repo_id) SELECT id FROM repositories ON CONFLICT(repo_id) DO NOTHING" if postgres
+        else "INSERT OR IGNORE INTO lfs_inventory_epochs(repo_id) SELECT id FROM repositories")
+    def epochs():
+        return list(map(int,run("SELECT count(*),min(lfs_publication_seq),max(lfs_publication_seq) FROM lfs_inventory_epochs").split("|")))
+    assert epochs()==[64,1,1]
     run("ANALYZE post_receive_pushes")
     if conn:
         conn.commit()
@@ -209,17 +215,25 @@ def sample(label, url, path, conn):
     record['observed'] = []
     record['live'] = []
     record['inventory'] = []
+    record['elapsed'] = []
+    record['epochs'] = []
     for step in range(1, rounds + 1):
-        row = {}
+        row,times = {},{}
         transactions = [dict(batches(hist + step, repo, label)) for repo in range(1, repos+1)]
         for phase in transactions[0]:
             if postgres:
                 stats = "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(),'0/0')"
                 sql = "".join("BEGIN;" + ";".join(t[phase]) + ";COMMIT;\n" for t in transactions)
-                a,b = map(int, run(stats + ";\n" + sql + stats).splitlines())
-                row[phase] = b-a
+                # One psql process for the phase. Server clock bracketing
+                # includes sending the SQL and all individual durable commits.
+                tick="SELECT EXTRACT(EPOCH FROM clock_timestamp())"
+                a,start,stop,b=run(stats+";\n"+tick+";\n"+sql+tick+";\n"+stats).splitlines()
+                row[phase]=int(b)-int(a)
+                times[phase]=(float(stop)-float(start))*1000/repos
             else:
+                start=time.monotonic_ns()
                 row[phase] = sum(batch(t[phase]) for t in transactions)
+                times[phase]=(time.monotonic_ns()-start)/1e6/repos
             expected = {"stage": "state='staged'", "publish": "publication_generation IS NOT NULL",
                         "seal": "state='ready' AND accepted IS NOT NULL", "claim": "state='ready' AND lease_token IS NOT NULL",
                         "retry": "state='ready' AND attempts=1 AND lease_token IS NULL AND error_code='replay_failed'",
@@ -245,13 +259,18 @@ def sample(label, url, path, conn):
         assert run("SELECT count(*) FROM post_receive_push_capacity WHERE pending<>0 OR bytes<>0")=="0"
         actual = list(map(int, run(check).split("|")))
         assert actual == [(hist + step) * repos, 0, 0, 0, 0, 15 * step * repos, 0], actual
+        assert min(times.values())>0
+        record["elapsed"].append(times)
         record["wal"].append(row)
+        epoch=1+4*step+step//2
+        assert epochs()==[64,epoch,epoch]
+        record['epochs'].append(epoch)
     record.update(after=footprint(), final=actual)
     if postgres:
         record["updates"] = list(map(int, run("SELECT n_tup_upd,n_tup_hot_upd,n_tup_newpage_upd FROM pg_stat_user_tables WHERE relname='post_receive_pushes'").split("|")))
     else:
         assert not run("PRAGMA foreign_key_check") and run("PRAGMA integrity_check(1)") == "ok"
-    # Failed stage leaves no new occurrence, private input, plan, pins or charge.
+    # Rolled-back stage leaves no new occurrence, pins or charge.
     before=run(check)
     stage=dict(batches(hist+rounds+1,37,label))["stage"]
     if postgres:
@@ -323,6 +342,57 @@ def sample(label, url, path, conn):
     if conn:conn.commit()
     assert run("SELECT count(*) FROM post_receive_object_pins")=="0"
     assert run("SELECT sum(pending),sum(bytes) FROM post_receive_push_capacity")=="0|0"
+    # Outside the 512 timed occurrences. Run the same real triggers, but
+    # generate the large synthetic inventory directly; never transfer a
+    # multi-megabyte result. These are storage, not replay-policy checks.
+    assert run("SELECT count(*) FROM post_receive_object_pins")=="0"
+    record['dead']=[]
+    for seq,n in [(145,70000),(146,70001)]:
+        def pin(k):return hashlib.sha256(f"large/{k}".encode()).hexdigest()[:40]
+        inventory=[pin(i) for i in range(n)]
+        context=encode({"required_objects":inventory})
+        charge=len(context)+4096
+        assert charge<4194304
+        identifier=f"large-{seq}"
+        pred=f" WHERE repo_id=39 AND id='{identifier}'"
+        stage=[f"UPDATE repositories SET post_receive_sequence={seq} WHERE id=39",
+            f"INSERT INTO {table}{cols}) VALUES('{identifier}',39,{actor},FALSE,{seq},'{context}',{charge},4096,{now},{now},'staged',TRUE)",
+            "UPDATE post_receive_repo_capacity SET pending=pending+1 WHERE repo_id=39",
+            f"UPDATE post_receive_push_capacity SET pending=pending+1,bytes=bytes+{charge} WHERE id=7"]
+        costs=[batch(stage)]
+        def retained():
+            assert run("SELECT sum(pending),sum(bytes) FROM post_receive_push_capacity")==f"1|{charge}"
+            assert run("SELECT sum(pending) FROM post_receive_repo_capacity")=="1"
+            assert run("SELECT count(*),min(length(oid)),max(length(oid)) FROM post_receive_object_pins WHERE repo_id=39")==(
+                f"{n}|{size}|{size}" if n<=70000 else "1|0|0")
+        retained()
+        costs.append(batch([f"UPDATE {table} SET state='dead',error_code='attempt_limit',attempts=5{pred} AND state='staged'"]))
+        retained()
+        assert run(f"SELECT count(*) FROM {table}{pred} AND state='dead' AND accepted IS NULL")=="1"
+        # The unique unsealed fence must reject this second staged occurrence.
+        run(f"""INSERT INTO {table}{cols}) VALUES('conflict-{seq}',39,{actor},FALSE,{seq+1000},'{{}}',3,1,{now},{now},'staged',TRUE)
+            ON CONFLICT DO NOTHING""")
+        if conn:conn.commit()
+        assert run(f"SELECT count(*) FROM {table} WHERE id='conflict-{seq}'")=="0"
+        if n<=70000:
+            # A storage-only repair moves through sealed ready and dead.
+            costs.append(batch([f"UPDATE {table} SET state='ready',accepted='[]',accepted_at={now},attempts=0,error_code=NULL{pred} AND state='dead' AND accepted IS NULL"]))
+            retained()
+            costs.append(batch([f"UPDATE {table} SET state='dead',attempts=5,error_code='replay_failed'{pred} AND state='ready'"]))
+            retained()
+            assert run(f"SELECT count(*) FROM {table}{pred} AND state='dead' AND accepted IS NOT NULL")=="1"
+            end="done"
+        else:
+            end="cancelled"
+        costs.append(batch([f"UPDATE {table} SET state='{end}',context='{{}}',reserved_bytes=1{pred} AND state='dead'"]))
+        assert run(f"SELECT count(*) FROM {table}{pred} AND state='{end}'")=="1"
+        assert run("SELECT count(*) FROM post_receive_object_pins")=="0"
+        assert run("SELECT sum(pending),sum(bytes) FROM post_receive_push_capacity")=="0|0"
+        assert run("SELECT sum(pending) FROM post_receive_repo_capacity")=="0"
+        record['dead'].append([n,charge,end,costs])
+    record['cleanup']=list(map(int,run(check).split('|')))
+    assert record['cleanup'][:6]==[62*136+2,0,0,0,0,62*8*15]
+    if conn:assert not run("PRAGMA foreign_key_check") and run("PRAGMA integrity_check(1)")=="ok"
     result["samples"].append(record)
     print(label, record["before"], record["after"], record.get("updates"), actual)
 
