@@ -1,4 +1,4 @@
-"""Disposable full-schema Codeyard engagement skew diagnostic."""
+"""Write and plan diagnostics on disposable full schemas, never a server throughput score."""
 from contextlib import closing
 from pathlib import Path
 import hashlib
@@ -6,9 +6,9 @@ import json
 import os
 import re
 import sqlite3
+import struct
 import sys
 import tempfile
-import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench
@@ -18,249 +18,310 @@ engine = os.environ["ENGINE"]
 order = os.environ["DB_ORDER"]
 assert order in ("forward", "reverse") and engine in ("postgres", "sqlite")
 postgres = engine == "postgres"
-reverse = order == "reverse"
 out = Path(os.environ["out"])
-config = json.loads(Path(__file__).with_name("page-sql.json").read_bytes())[engine]
+config = json.loads(Path(__file__).with_name("page-sql.json").read_bytes())
 result = dict(engine=engine, order=order, revision=os.environ["GITHUB_SHA"],
               run=int(os.environ["GITHUB_RUN_ID"]), attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]),
-              samples=[], sizes={})
-sizes=[0,1,8,32,128,512,2048]
-owners=['few','dense','high','mirror']
-ids=dict(few=1,dense=2,high=4099,mirror=4100)
+              samples=[])
+table = "post_receive_pushes"
+index = "post_receive_repository_all"
+now = "'2026-08-01T10:00:00.000000Z'"
+hist = 128
+repos = 64
+rounds = 8
+cols = "(id,repo_id,actor_id,quorum,sequence,context,reserved_bytes,accepted_limit,created_at,next_attempt_at,state,native_receive"
+history = f"""WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{hist})
+    INSERT INTO {table}{cols},accepted,accepted_at)
+    SELECT '00000000-0000-4000-8000-' || substr('000000000000'||(i*1000+r.id),-12),
+        r.id,r.owner_user_id,FALSE,i,'{{}}',1,4096,{now},{now},'done',TRUE,'[]',{now}
+    FROM n CROSS JOIN repositories r ORDER BY i,r.id""".replace("substr('000000000000'||(i*1000+r.id),-12)",
+                                                                "right('000000000000'||(i*1000+r.id),12)" if postgres
+                                                                else "substr('000000000000'||(i*1000+r.id),-12)")
+check = """SELECT (SELECT count(*) FROM post_receive_pushes),
+   (SELECT count(*) FROM post_receive_object_pins),
+   (SELECT sum(pending) FROM post_receive_repo_capacity),
+   (SELECT sum(pending) FROM post_receive_push_capacity),
+   (SELECT sum(bytes) FROM post_receive_push_capacity),
+   (SELECT count(*) FROM post_receive_effects),
+   (SELECT count(*) FROM post_receive_pushes WHERE state<>'done' OR lease_token IS NOT NULL OR context<>'{}' OR accepted<>'[]')"""
+probes = ["SELECT count(*) FROM post_receive_pushes WHERE repo_id=37",
+          "SELECT id FROM post_receive_pushes WHERE repo_id=37 AND sequence=128",
+          "SELECT id FROM post_receive_pushes WHERE repo_id=37 AND state IN ('prepared','staged','ready','profiles','dead') ORDER BY created_at,id LIMIT 32",
+          "SELECT oid FROM post_receive_object_pins WHERE repo_id=37 ORDER BY oid,sequence LIMIT 4097"]
 
-def fixtures():
-    yield """WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4100)
-        INSERT INTO users(username) SELECT 'bench-user-'||i FROM n ORDER BY i"""
-    yield """INSERT INTO sessions(id,user_id,expires_at)
-        SELECT 'session-fixture',id,'2099-01-01T00:00:00.000000Z' FROM users WHERE username='bench-user-3'"""
-    for owner in owners:
-        for n in sizes:
-            yield f"""INSERT INTO repositories(owner_user_id,name,disk_path)
-                SELECT id,'{owner}-{n}','/fixture/{owner}-{n}.git' FROM users
-                WHERE username='bench-user-{ids[owner]}'"""
-            if n:
-                for tbl in ['stars','watches']:
-                    cols,expression=('','') if tbl=='stars' else (',level',",CASE WHEN (u.id-a.id)%7=0 THEN 'ignoring' WHEN (u.id-a.id)%3=0 THEN 'custom' ELSE 'watching' END")
-                    yield f"""INSERT INTO {tbl}(repo_id,user_id{cols})
-                     SELECT r.id,u.id{expression} FROM repositories r JOIN users a ON a.username='bench-user-2'
-                     JOIN users u ON u.id BETWEEN a.id+1 AND a.id+{n} WHERE r.name='{owner}-{n}'"""
-    # A small number of counted watches can coexist with a large ignored roster.
-    yield """INSERT INTO watches(repo_id,user_id,level)
-        SELECT r.id,u.id,'ignoring' FROM repositories r JOIN users a ON a.username='bench-user-2'
-        JOIN users u ON u.id BETWEEN a.id+2049 AND a.id+4096
-        WHERE r.name IN ('dense-1','few-1','dense-32','few-32','high-1','high-32','mirror-1','mirror-32')"""
-    for owner in owners:
-        bound=6 if owner=='few' else 4096
-        pair=f"""FROM users a JOIN users b ON b.username='bench-user-2'
-             JOIN users u ON u.id BETWEEN b.id+1 AND b.id+{bound}
-             WHERE a.username='bench-user-{ids[owner]}'"""
-        ends='u.id,a.id' if owner in ('high','mirror') else 'a.id,u.id'
-        if postgres and owner=='mirror':
-            yield f"""INSERT INTO social_pair_projections(lo_id,hi_id,home_epoch,pair_seq,
-                    follow_lo_hi,follow_hi_lo,block_lo_hi,block_hi_lo)
-                SELECT {ends},0,1,FALSE,FALSE,((u.id-b.id)%4<>2),TRUE {pair} AND (u.id-b.id)%2=0"""
-        else:
-            yield f"""INSERT INTO social_pairs(lo_id,hi_id,block_lo_hi,block_hi_lo)
-                SELECT {ends},((u.id-b.id)%4<>2),TRUE {pair} AND (u.id-b.id)%2=0"""
-        yield f"""INSERT INTO block_cutoffs(owner_kind,owner_id,owner_user_id,user_id,cutoff)
-                SELECT 'user',a.id,a.id,u.id,(SELECT MAX(block_gen) FROM watches)
-                {pair} AND (u.id-b.id)%3=0"""
-    yield """WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2048)
-        INSERT INTO repositories(owner_user_id,name,disk_path)
-        SELECT u.id,'other-'||i,'/other-'||i||'.git' FROM n JOIN users u ON u.username='bench-user-1'"""
-    # Unrelated follows should not mask the blocked-pair indexes.
-    yield """WITH RECURSIVE delta(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM delta WHERE n<8)
-        INSERT INTO social_pairs(lo_id,hi_id,follow_lo_hi)
-        SELECT a.id,b.id,TRUE FROM users a CROSS JOIN delta
-        JOIN users b ON b.id=a.id+delta.n
-        WHERE a.id>=(SELECT id FROM users WHERE username='bench-user-3') AND b.id<=(SELECT id FROM users WHERE username='bench-user-4098')"""
-    yield """INSERT INTO repo_access(repo_id,user_id,access_level)
-        SELECT r.id,u.id,3 FROM repositories r JOIN users u ON u.username='bench-user-3'
-        WHERE r.name LIKE 'dense-%' OR r.name LIKE 'few-%' OR r.name LIKE 'high-%' OR r.name LIKE 'mirror-%'"""
-    # Resolve all deferred fixture work before changing indexes.
-    if postgres:
-        yield 'SET CONSTRAINTS ALL IMMEDIATE'
-    yield from config['ddl']
-    for name in ['users','repositories','stars','watches','repo_access','social_pairs','organization_blocks','block_cutoffs']+(['social_pair_projections','account_moves'] if postgres else []):
-        yield 'ANALYZE '+name
 
-def probe(work, url, conn):
+# All layouts admit identical total inputs, isolate credentials by the
+# profile handoff and retire the plan at done. The synthetic rule input
+# models changing payload size, not actual rule execution.
+widths=(8,8,30,30,120,120,640,640)
+
+def detach(label, seq, repo=37):
+    return label=="detached" or (label=="large" and len(encode(documents(seq,repo)[1]))>4096)
+
+def documents(seq,repo):
+    def oid(k):return hashlib.sha256(f"{seq}/{repo}/{k}".encode()).hexdigest()[:40]
+    inv={"required_objects":[oid(i) for i in range(4)]}
+    width=widths[min(seq-hist-1,7)]
+    update=dict(reference="refs/heads/main",old=oid(1),new=oid(2))
+    plan=dict(repo_id=repo,owner_kind="user",owner="bench0",is_private=False,
+              updates=[update],default_branch="main",rule_snapshot={"inputs":[oid(i) for i in range(4,4+width)]})
+    private=dict(credential={"subject":"fixture","salt":oid(900)},browser_session=oid(901))
+    return inv,plan,private,[update]
+
+def encode(doc):return json.dumps(doc,separators=(',',':'),sort_keys=True)
+
+def batches(seq,repo,label):
+    inv,plan,private,accepted=documents(seq,repo)
+    side=detach(label,seq,repo)
+    clean=inv if side else {**inv,**plan}
+    context=encode({**clean,**private} if label=="current" else clean)
+    reserve=4096+2+len(encode({**inv,**plan,**private}))
+    assert reserve<40000
+    identifier=f"10000000-0{seq}-4000-8000-{repo:012}"
+    selection=f" WHERE id='{identifier}' AND sequence={seq}"
+    def change(assign,condition):return f"UPDATE {table} SET {assign}{selection} AND {condition}"
+    extra="" if label=="current" else ",private_input"
+    val="" if label=="current" else f",'{encode(private)}'"
+    stage=[f"UPDATE repositories SET post_receive_sequence={seq},contribution_version=contribution_version+1 WHERE id={repo}",
+        f"""INSERT INTO {table}{cols}{extra}) SELECT '{identifier}',
+            r.id,r.owner_user_id,FALSE,{seq},'{context}',{reserve},4096,{now},{now},'staged',TRUE{val}
+            FROM repositories r WHERE r.id={repo}""",
+        f"UPDATE post_receive_repo_capacity SET pending=pending+1 WHERE repo_id={repo}",
+        f"UPDATE post_receive_push_capacity SET pending=pending+1,bytes=bytes+{reserve} WHERE id={repo%16}"]
+    if side:stage.append(f"INSERT INTO post_receive_plans(push_id,body) VALUES('{identifier}','{encode(plan)}')")
+    yield "stage",stage
+    yield "publish",[change(f"publication_generation={seq},publication_shared_generation=1","state='staged'")]
+    yield "seal",[change(f"accepted='{encode(accepted)}',accepted_at={now},state='ready',next_attempt_at={now}","state='staged'")]
+    claim="attempts=attempts+1,lease_token='claim-'||id,lease_until='2026-08-01T10:05:00.000000Z'"
+    yield "claim",[change(claim,"state='ready' AND lease_token IS NULL")]
+    prefix='claim-'
+    release=f"lease_token=NULL,lease_until=NULL,next_attempt_at={now}"
+    if seq%2==0:
+        yield "retry",[change(f"state='ready',error_code='replay_failed',{release}","state='ready' AND lease_token='claim-'||id")]
+        yield "reclaim",[change(claim.replace("claim-","retry-"),"state='ready' AND lease_token IS NULL AND attempts=1")]
+        prefix='retry-'
+    yield "effects",[f"""WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<15)
+            INSERT INTO post_receive_effects(push_id,repo_id,kind,subject,created_at)
+            SELECT p.id,p.repo_id,'step-'||i,'repository',{now}
+            FROM {table} p CROSS JOIN n WHERE p.repo_id={repo} AND p.sequence={seq} AND p.state='ready'"""]
+    redact=f"context='{encode(clean)}'" if label=="current" else "private_input=NULL"
+    yield "redact",[change(f"state='profiles',{redact},attempts=0,error_code=NULL,{release}",f"state='ready' AND lease_token='{prefix}'||id")]
+    yield "profiles",[change(claim,"state='profiles' AND lease_token IS NULL")]
+    done=[change(f"state='done',context='{{}}',accepted='[]',reserved_bytes=1,{release}","state='profiles' AND lease_token='claim-'||id")]
+    if side:done.append(f"DELETE FROM post_receive_plans WHERE push_id='{identifier}' AND EXISTS(SELECT 1 FROM {table} WHERE id='{identifier}' AND state='done')")
+    yield "done",done
+
+def observe(run,seq,label,phase):
+    side=label in ("detached","large")
+    auth="p.private_input" if label!="current" else "NULL"
+    payload="s.body" if side else "NULL"
+    join=" LEFT JOIN post_receive_plans s ON s.push_id=p.id" if side else ""
+    if side:assert int(run("SELECT count(*) FROM post_receive_plans"))==(64 if phase!="done" and detach(label,seq) else 0)
+    if label!="current":
+        assert int(run(f"SELECT count(*) FROM {table} WHERE private_input IS NOT NULL"))==(64 if phase in ("seal","retry") else 0)
+    context,private,body,sealed=run(f"""SELECT p.context,COALESCE({auth},'{{}}'),COALESCE({payload},'{{}}'),p.accepted
+        FROM {table} p{join} WHERE p.repo_id=37 AND p.sequence={seq}""").split('|')
+    sections=list(map(json.loads,[context,private,body]))
+    doc={k:v for section in sections for k,v in section.items()}
+    assert sum(map(len,sections))==len(doc)
+    inv,plan,credentials,accepted=documents(seq,37)
+    expected={**inv,**plan,**credentials}
+    if phase=="redact":expected={**inv,**plan}
+    if phase=="done":expected,accepted={},[]
+    assert doc==expected and json.loads(sealed)==accepted
+    return [seq,phase,len(encode(doc)),hashlib.sha256((encode(doc)+sealed).encode()).hexdigest()]
+
+def wal_frame(path):
+    # One connection after the server stopped. Require matching WAL-index
+    # headers and account for checkpoint resets via salt, not file size.
+    with open(str(path) + "-shm", "rb") as f:
+        b = f.read(96)
+    assert b[:48] == b[48:] and b[12] == 1 and struct.unpack_from("=I", b)[0] == 3007000
+    size, frame = struct.unpack_from("=HI", b, 14)
+    assert size == 4096 and frame > 0
+    return b[32:40], frame
+
+
+def sample(label, url, path, conn):
     pg = bench.Postgres(url) if postgres else None
-    def run(sql):
-        if not postgres:
-            return conn.execute(sql).fetchall()
-        code, text = pg.query(script="SET statement_timeout='60s';\n" + sql + ";\n", timeout=95)
-        if code:
-            print(re.findall(r'ERROR:\s+([0-9A-Z]{5}): ([^\n]{1,180})', text)[:2])
-            raise ValueError("SQL diagnostic failed")
-        return text.strip()
 
-    if postgres:
-        version=run("SELECT current_setting('server_version_num'),current_setting('fsync'),"
-                    "current_setting('synchronous_commit'),current_setting('full_page_writes'),"
-                    "current_setting('plan_cache_mode'),current_setting('jit')")
-        assert re.fullmatch(r"19\d{4}\|on\|on\|on\|auto\|off", version)
-        run("BEGIN;"+";\n".join(fixtures())+";COMMIT")
-    else:
-        run("PRAGMA foreign_keys=ON")
-        run("PRAGMA synchronous=FULL")
-        assert [run("PRAGMA "+s)[0][0] for s in ('journal_mode','foreign_keys','synchronous')]==['wal',1,2]
-        version=sqlite3.sqlite_version
+    def run(sql):
+        if postgres:
+            code, text = pg.query(script="SET statement_timeout='60s';\n" + sql + ";\n", timeout=95)
+            if code:
+                print(re.findall(r'ERROR:\s+([0-9A-Z]{5}): ([^\n]{1,180})', text)[:2])
+                raise ValueError("SQL diagnostic failed")
+            return text.strip()
+        return "|".join(str(v) for row in conn.execute(sql).fetchmany(2) for v in row)
+
+    def batch(stmts):
+        if postgres:
+            stats = "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(),'0/0')"
+            data = run(stats + "; BEGIN;" + ";".join(stmts) + "; COMMIT;" + stats)
+            a, b = map(int, data.splitlines())
+            return b - a
+        a = wal_frame(path)
         with conn:
             conn.execute("BEGIN IMMEDIATE")
-            for sql in fixtures():
-                run(sql)
-    result['version']=version
-    grants=run('SELECT count(*) FROM repo_access WHERE access_level=3')
-    result['grants']=int(grants) if postgres else grants[0][0]
-    assert result['grants']==28
-    pairs=run("SELECT count(*) FROM social_pairs")
-    result['pairs']=int(pairs) if postgres else pairs[0][0]
-    assert result['pairs']==2051+4096*8-36+(2048 if postgres else 4096)
-    result['mirrors']=int(run('SELECT count(*) FROM social_pair_projections')) if postgres else 0
-    assert result['mirrors']==(2048 if postgres else 0)
-    n=run("SELECT count(*) FROM watches WHERE level='ignoring'")
-    result['ignored']=int(n) if postgres else n[0][0]
-    assert result['ignored']==16384+4*sum(size//7 for size in sizes)
-    result['rows']=2076
-    rows=run("SELECT count(*) FROM repositories")
-    assert (int(rows) if postgres else rows[0][0])==result['rows']
-    n=run("SELECT COUNT(*) FROM scope_denials")
-    result['denials']=int(n) if postgres else n[0][0]
-    assert result['denials']==(2048*3+3)*2+1365*3+2
-    v=run("SELECT id FROM users WHERE username='bench-user-3'")
-    actor=int(v) if postgres else v[0][0]
-    for owner in sorted(owners,reverse=reverse):
-        handle='BENCH-USER-'+str(ids[owner])
-        for label in sorted(config['queries'],reverse=reverse):
-            sql=config['queries'][label]
-            for shape in sorted(sizes,reverse=reverse):
-                repo=run(f"SELECT id FROM repositories WHERE name='{owner}-{shape}'")
-                rid=int(repo) if postgres else repo[0][0]
-                allowed=[i for i in range(1,shape+1) if (owner=='few' and i>6) or (i%2 and i%3)]
-                expected=[[len(allowed),sum(i%7!=0 for i in allowed)]]
-                item=dict(owner=owner,label=label,shape=shape,expected=expected)
-                if postgres:
-                    types="text,text,bigint,text,text"
-                    vals=f"('{handle}','{owner.upper()}-{shape}',{actor},'session-fixture','unused')"
-                    stmt=f"PREPARE q({types}) AS {sql};"
-                    selected=run(f"PREPARE confirm({types}) AS SELECT id,native_access,stars_count,watchers_count,starred,watch_level FROM ({sql}) p;EXECUTE confirm{vals}").split('|')
-                    assert selected[:2]==[str(rid),'3'] and selected[4:]==(['t','watching'] if shape else ['f','']),selected
-                    actual=[list(map(int,selected[2:4]))]
-                    paths=[work/f"probe-{i}" for i in range(12)]
-                    batch=[stmt]
-                    for path in paths:
-                        assert re.fullmatch(r"[/a-zA-Z0-9._-]+",str(path))
-                        batch.extend([f"\\o {path}",f"EXPLAIN (ANALYZE,BUFFERS,TIMING OFF,FORMAT JSON) EXECUTE q{vals};","\\o"])
-                    batch.append("SELECT generic_plans,custom_plans FROM pg_prepared_statements WHERE name='q'")
-                    counters=list(map(int,run("\n".join(batch)).split("|")))
-                    assert sum(counters)==12
-                    plans=[]
-                    for path in paths:
-                        assert 10<path.stat().st_size<2**22
-                        plans.append(json.loads(path.read_bytes())[0])
-                        path.unlink()
-                    plan=plans[-1]["Plan"]
-                    if owner=='few' or shape!=2048:
-                        plan={k:plan[k] for k in ['Actual Rows','Shared Hit Blocks','Shared Read Blocks']}
-                    item.update(counters=counters,plan=plan,times=[[p["Planning Time"],p["Execution Time"]] for p in plans])
-                else:
-                    values=(handle,owner.upper()+'-'+str(shape),actor,'session-fixture','unused')
-                    bind={str(i+1):v for i,v in enumerate(values)}
-                    def fetch():
-                        cursor=conn.execute(sql,bind)
-                        row,=cursor.fetchmany(2)
-                        fields=dict(zip((x[0] for x in cursor.description),row,strict=True))
-                        assert fields['id']==rid and fields['native_access']==3
-                        assert (fields['starred'],fields['watch_level'])==((1,'watching') if shape else (0,None))
-                        return [[fields['stars_count'],fields['watchers_count']]]
-                    actual=fetch()
-                    plan=conn.execute("EXPLAIN QUERY PLAN "+sql,bind).fetchall()
-                    progress=[]
-                    conn.set_progress_handler(lambda:progress.append(1),100)
-                    assert fetch()==actual
-                    conn.set_progress_handler(None,0)
-                    times=[]
-                    for _ in range(20):
-                        start=time.perf_counter_ns()
-                        rows=conn.execute(sql,bind).fetchmany(102)
-                        times.append((time.perf_counter_ns()-start)/1e6)
-                        assert len(rows)==len(expected)
-                    item.update(plan=plan,steps=len(progress),times=times)
-                assert expected==actual,(label,shape,actual[:3],expected[:3])
-                item['digest']=hashlib.sha256(json.dumps(actual).encode()).hexdigest()
-                result['samples'].append(item)
-        print(engine,owner,len(result['samples']))
+            for stmt in stmts:
+                conn.execute(stmt)
+        b = wal_frame(path)
+        frames = b[1] - (a[1] if a[0] == b[0] else 0)
+        assert frames > 0
+        return frames * (4096 + 24)
 
-    # Untimed controls use fresh edges. Compare each view to known answers after
-    # inserts, including canonical/mirror precedence when either endpoint moves.
-    def controls():
-        yield "INSERT INTO organizations(name) VALUES('control-org')"
-        yield "INSERT INTO repositories(owner_kind,owner_org_id,name,disk_path) SELECT 'org',id,'control-org','/ctl/org.git' FROM organizations WHERE name='control-org'"
-        for i in range(1,14):
-            yield f"INSERT INTO users(username) VALUES('ctl-{i}')"
-            yield f"INSERT INTO repositories(owner_user_id,name,disk_path) SELECT id,'control-{i}','/ctl/{i}.git' FROM users WHERE username='ctl-{i}'"
-        for i in range(1,12):
-            hi=12 if i<=9 else 13
-            for table in ('stars','watches'):
-                for owner,actor in ((i,hi),(hi,i),('org',i)):
-                    yield f"INSERT INTO {table}(repo_id,user_id) SELECT r.id,u.id FROM repositories r JOIN users u ON u.username='ctl-{actor}' WHERE r.name='control-{owner}'"
-        yield """INSERT INTO organization_blocks(org_id,user_id) SELECT o.id,u.id FROM organizations o
-            JOIN users u ON u.username IN ('ctl-1','ctl-2') WHERE o.name='control-org'"""
-        yield """INSERT INTO block_cutoffs(owner_kind,owner_id,owner_org_id,user_id,cutoff)
-            SELECT 'org',o.id,o.id,u.id,9223372036854775807 FROM organizations o
-            JOIN users u ON u.username IN ('ctl-2','ctl-3') WHERE o.name='control-org'"""
-        for i in (1,2,3,4,5,6,7,8,11):
-            hi=12 if i<=9 else 13
-            yield f"""INSERT INTO social_pairs(lo_id,hi_id,block_lo_hi,block_hi_lo)
-                SELECT a.id,b.id,{i%2==0},{i%2==1 and i!=7} FROM users a JOIN users b
-                ON b.username='ctl-{hi}' WHERE a.username='ctl-{i}'"""
-        if postgres:
-            for i in (6,7,8,9,10):
-                hi=12 if i<=9 else 13
-                yield f"""INSERT INTO social_pair_projections(lo_id,hi_id,home_epoch,pair_seq,
-                    follow_lo_hi,follow_hi_lo,block_lo_hi,block_hi_lo)
-                    SELECT a.id,b.id,0,1,FALSE,FALSE,{i!=6},FALSE FROM users a JOIN users b
-                    ON b.username='ctl-{hi}' WHERE a.username='ctl-{i}'"""
-            for i,state in [(1,'pending'),(2,'frozen'),(3,'receiving'),(4,'switched'),(5,'released'),(8,'released'),(13,'switched')]:
-                yield f"""INSERT INTO account_moves(account_kind,account_id,target_cell,state,origin,attempt_id,expires_at)
-                    SELECT 'user',id,1,'{state}','manual',gen_random_uuid(),clock_timestamp()+interval '1 hour'
-                    FROM users WHERE username='ctl-{i}'"""
     if postgres:
-        run("BEGIN;"+";".join(controls())+";COMMIT")
+        version = run("SELECT current_setting('server_version_num'),current_setting('fsync'),"
+                      "current_setting('synchronous_commit'),current_setting('full_page_writes'),"
+                      "current_setting('plan_cache_mode'),current_setting('jit')")
+        assert re.fullmatch(r"19\d{4}\|on\|on\|on\|auto\|off", version)
     else:
-        with conn:
-            conn.execute('BEGIN IMMEDIATE')
-            for sql in controls():run(sql)
-    blocked={1,2,6,8,9,11} if postgres else {1,2,3,4,5,6,8,11}
-    expected={'control-'+str(i):int(i not in blocked) for i in range(1,12)}
-    expected.update({'control-12':9-len(blocked-{11}),'control-13':1,'control-org':8})
-    result['controls']={}
-    for label in sorted(config['queries']):
-        sql=f"SELECT name,stars_count,watchers_count FROM {label}_engagement WHERE name LIKE 'control-%' ORDER BY name"
-        rows=run(sql)
-        if postgres:rows=[line.split('|') for line in rows.splitlines()]
-        assert len(rows)==14
-        got={name:[int(a),int(b)] for name,a,b in rows}
-        assert got=={k:[v,v] for k,v in expected.items()},(label,got)
-        result['controls'][label]=got
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA synchronous=FULL")
+        assert [run("PRAGMA " + k) for k in ("journal_mode", "foreign_keys", "synchronous")] == ["wal", "1", "2"]
+        version = sqlite3.sqlite_version
+    assert run("SELECT count(*) FROM repositories") == "0"
+    for sql in config[engine][label]:
+        run(sql)
+    run(f"""WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{repos})
+        INSERT INTO repositories(owner_user_id,name,disk_path,post_receive_sequence)
+        SELECT u.id,'fixture-'||i,'/fixture-'||i||'.git',{hist} FROM n JOIN users u ON u.username='bench0'""")
+    assert run("SELECT count(*),min(id),max(id) FROM repositories") == "64|1|64"
+    run("INSERT INTO post_receive_repo_capacity(repo_id,pending) SELECT id,0 FROM repositories")
+    if conn:
+        conn.commit()
+    initial = batch([history])
+    run("ANALYZE post_receive_pushes")
+    if conn:
+        conn.commit()
+
+    split = label in ("detached", "large")
+    def footprint():
+        if postgres:
+            return list(map(int, run(f"""SELECT pg_table_size('{table}'),pg_indexes_size('{table}'),
+                COALESCE(pg_total_relation_size(to_regclass('post_receive_plans')),0)""").split("|")))
+        return list(map(int, run(f"""SELECT sum(pgsize) FILTER (WHERE name='{table}'),
+             sum(pgsize) FILTER (WHERE name<>'{table}' AND name NOT LIKE '%post_receive_plans%'),
+             COALESCE(sum(pgsize) FILTER (WHERE name LIKE '%post_receive_plans%'),0) FROM dbstat
+             WHERE name IN (SELECT name FROM sqlite_master WHERE tbl_name IN ('{table}','post_receive_plans'))""").split("|")))
+
+    reads = list(probes)
+    fields="p.context,p.accepted"+("" if label=="current" else ",p.private_input")+(",s.body" if split else "")
+    join=" LEFT JOIN post_receive_plans s ON s.push_id=p.id" if split else ""
+    reads.append(f"SELECT {fields} FROM {table} p{join} WHERE p.repo_id=37 AND p.sequence=129")
+    def plans():
+        if postgres:
+            return [json.loads(run("EXPLAIN (ANALYZE,BUFFERS,TIMING OFF,FORMAT JSON) " + sql))[0] for sql in reads]
+        return [conn.execute("EXPLAIN QUERY PLAN " + sql).fetchall() for sql in reads]
+
+    record = dict(variant=label, version=version, history=initial, before=footprint(), wal=[])
+    assert (record["before"][2] > 0) == split
+    record['observed'] = []
+    record['live'] = []
+    for step in range(1, rounds + 1):
+        row = {}
+        transactions = [dict(batches(hist + step, repo, label)) for repo in range(1, repos+1)]
+        for phase in transactions[0]:
+            if postgres:
+                stats = "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(),'0/0')"
+                sql = "".join("BEGIN;" + ";".join(t[phase]) + ";COMMIT;\n" for t in transactions)
+                a,b = map(int, run(stats + ";\n" + sql + stats).splitlines())
+                row[phase] = b-a
+            else:
+                row[phase] = sum(batch(t[phase]) for t in transactions)
+            expected = {"stage": "state='staged'", "publish": "publication_generation IS NOT NULL",
+                        "seal": "state='ready' AND accepted IS NOT NULL", "claim": "state='ready' AND lease_token IS NOT NULL",
+                        "retry": "state='ready' AND attempts=1 AND lease_token IS NULL AND error_code='replay_failed'",
+                        "reclaim": "state='ready' AND attempts=2 AND lease_token='retry-'||id",
+                        "effects": "state='ready'", "redact": "state='profiles' AND lease_token IS NULL AND attempts=0",
+                        "profiles": "state='profiles' AND lease_token IS NOT NULL AND attempts=1",
+                        "done": "state='done' AND lease_token IS NULL AND attempts=1"}
+            assert run(f"SELECT count(*) FROM {table} WHERE sequence={hist + step} AND {expected[phase]}") == "64"
+            if phase in ("seal","retry","redact","done"):
+                record["observed"].append(observe(run, hist+step, label, phase))
+            if phase=="seal":
+                record["live"].append(footprint())
+            if phase in ("seal", "redact"):
+                assert run("SELECT count(*),sum(CASE WHEN length(oid)=40 THEN 1 ELSE 0 END) FROM post_receive_object_pins") == "256|256"
+                if step == 1 and phase == "seal":
+                    record["plans"] = plans()
+        assert min(row.values()) > 0
+        assert run("SELECT count(*) FROM post_receive_push_capacity WHERE pending<>0 OR bytes<>0")=="0"
+        actual = list(map(int, run(check).split("|")))
+        assert actual == [(hist + step) * repos, 0, 0, 0, 0, 15 * step * repos, 0], actual
+        record["wal"].append(row)
+    record.update(after=footprint(), final=actual)
+    if postgres:
+        record["updates"] = list(map(int, run("SELECT n_tup_upd,n_tup_hot_upd,n_tup_newpage_upd FROM pg_stat_user_tables WHERE relname='post_receive_pushes'").split("|")))
+    else:
+        assert not run("PRAGMA foreign_key_check") and run("PRAGMA integrity_check(1)") == "ok"
+    # Failed stage leaves no new occurrence, private input, plan, pins or charge.
+    before=run(check)
+    stage=dict(batches(hist+rounds+1,37,label))["stage"]
+    if postgres:
+        run("BEGIN;"+";".join(stage)+";ROLLBACK")
+    else:
+        conn.execute("BEGIN IMMEDIATE")
+        for sql in stage:conn.execute(sql)
+        conn.rollback()
+    assert run(check)==before
+    if split:assert run("SELECT count(*) FROM post_receive_plans")=="0"
+    record["rollback"]=True
+    # Exercise both changed projections and invalid-inventory handling.
+    def pins(body, want):
+        run(f"UPDATE {table} SET state='profiles',context='{body}' WHERE repo_id=37 AND sequence=129")
+        assert run("SELECT oid FROM post_receive_object_pins WHERE repo_id=37 AND sequence=129") == want
+        assert run("SELECT count(*) FROM post_receive_object_pins WHERE repo_id=37 AND sequence=129")=="1"
+        run(f"UPDATE {table} SET state='done',context='{{}}' WHERE repo_id=37 AND sequence=129")
+    for objects, want in [(['a'*40],'a'*40), (['b'*40],'b'*40), (json.dumps(['a'*40],separators=(',',':')), ''), (False, ''), ([None], '')]:
+        before=json.dumps(dict(required_objects=['a'*40], credential='fixture'),separators=(',',':'))
+        run(f"UPDATE {table} SET state='ready',context='{before}' WHERE repo_id=37 AND sequence=129")
+        pins(json.dumps(dict(required_objects=objects)),want)
+    if conn:conn.commit()
+    # Cancel one unsealed occurrence and cascade-delete another while live.
+    stage=dict(batches(hist+rounds+1,37,label))["stage"]
+    batch(stage)
+    if split:assert run("SELECT count(*) FROM post_receive_plans")==str(int(detach(label, hist+rounds+1)))
+    clear="" if label=="current" else ",private_input=NULL"
+    cancel=[f"UPDATE {table} SET state='cancelled',context='{{}}',reserved_bytes=1{clear} WHERE repo_id=37 AND state='staged'"]
+    if split:cancel.append(f"DELETE FROM post_receive_plans WHERE push_id IN (SELECT id FROM {table} WHERE repo_id=37 AND state='cancelled')")
+    batch(cancel)
+    assert run("SELECT count(*) FROM post_receive_object_pins")=="0"
+    assert run("SELECT sum(pending) FROM post_receive_repo_capacity")=="0"
+    assert run("SELECT sum(pending),sum(bytes) FROM post_receive_push_capacity")=="0|0"
+    if split:assert run("SELECT count(*) FROM post_receive_plans")=="0"
+    batch(dict(batches(hist+rounds+2,37,label))["stage"])
+    if split:assert run("SELECT count(*) FROM post_receive_plans")=="1"
+    run("DELETE FROM repositories WHERE id=37")
+    if conn:
+        conn.commit()
+    assert run("SELECT count(*) FROM post_receive_pushes WHERE repo_id=37") == "0"
+    assert run("SELECT count(*) FROM post_receive_effects WHERE repo_id=37") == "0"
+    if split:assert run("SELECT count(*) FROM post_receive_plans")=="0"
+    assert run("SELECT count(*) FROM post_receive_object_pins")=="0"
+    assert run("SELECT sum(pending),sum(bytes) FROM post_receive_push_capacity")=="0|0"
+    record["cascade"]=True
+    result["samples"].append(record)
+    print(label, record["before"], record["after"], record.get("updates"), actual)
 
 
 def main():
-    args=bench.parse_args()
-    pg=os.environ.get("GITSERV_TEST_DATABASE_URL")
-    assert bool(pg)==postgres and args.binary and not args.url
-    with tempfile.TemporaryDirectory() as temp, bench.disposable_database(pg) as url:
-        work=Path(temp)
-        with bench.serving(args,work,url,work) as (base,_,_):
-            bench.local_account(base,"bench0",True,None)
-        if postgres:
-            probe(work,url,None)
-        else:
-            path=work/"state"/"gitserv.db"
-            with closing(sqlite3.connect(path.as_uri()+"?mode=rw",uri=True,timeout=5)) as conn:
-                probe(work,url,conn)
-    (out/"plans.json").write_text(json.dumps(result,sort_keys=True)+"\n")
+    args = bench.parse_args()
+    pg = os.environ.get("GITSERV_TEST_DATABASE_URL")
+    assert bool(pg) == postgres and args.binary and not args.url
+    for label in sorted(config[engine], reverse=order == "reverse"):
+        print("start", label)
+        with tempfile.TemporaryDirectory() as temp, bench.disposable_database(pg) as url:
+            work = Path(temp)
+            with bench.serving(args, work, url, work) as (base, _, _):
+                bench.local_account(base, "bench0", True, None)
+            if postgres:
+                sample(label, url, None, None)
+            else:
+                path = work / "state" / "gitserv.db"
+                with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=5)) as conn:
+                    sample(label, url, path, conn)
+    (out / "plans.json").write_text(json.dumps(result, sort_keys=True) + "\n")
 
 
 main()
