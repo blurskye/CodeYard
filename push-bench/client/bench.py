@@ -255,6 +255,8 @@ def serving(args, work, url, output):
                        ("DATABASE_POOL_SIZE", args.postgres_pool)):
         if value is not None:
             env[key] = str(value)
+    if not url:
+        env["RUST_LOG"] += ",sqlite_writer_wait=debug"
     if args.count_db_io and not url:
         counter = work / "db-io.bin"
         counter.write_bytes(bytes(24))
@@ -642,6 +644,43 @@ def edit_project(path, row, index, serial):
         file = path / folder / f"part{(serial + index * 17 + offset) % 128}.txt"
         data = hashlib.shake_256(f"{row}:{index}:{serial}:{offset}".encode()).hexdigest(2048)
         file.write_text("\n".join(data[i:i+64] for i in range(0, len(data), 64)) + "\n")
+
+
+def writer_events(messages, cuts):
+    # Only timing aggregates. Shared label covers direct queue writers and
+    # batched unit admission. BEGIN and COMMIT timings cover group writes only.
+    assert 0 <= cuts[0] <= cuts[1] <= cuts[2] <= len(messages)
+    phases = ("active", "tail", "drain")
+    keys = ("admission", "begin", "commit")
+    groups = {phase: {key: [] for key in keys} for phase in phases}
+    duration = re.compile(rb"SQLite (BEGIN IMMEDIATE|COMMIT) elapsed=(\d{1,12}(?:\.\d{1,12})?)(ns|us|\xc2\xb5s|ms|s)")
+    scale = {b"ns": 1, b"us": 1000, b"\xc2\xb5s": 1000, b"ms": 1000000, b"s": 1000000000}
+    events = 0
+    for line in re.finditer(rb"(?m)^.*?sqlite_writer_wait: ([^\n]{1,192})$", messages):
+        end = line.end()
+        if end <= cuts[0]:
+            continue
+        phase = "active" if end <= cuts[1] else "tail" if end <= cuts[2] else "drain"
+        value = line[1].strip()
+        wait = re.fullmatch(rb"us=(\d{1,12})", value)
+        if wait:
+            key, ns = "admission", int(wait[1]) * 1000
+        else:
+            elapsed = duration.fullmatch(value)
+            if not elapsed:
+                raise BenchError("unrecognized writer event")
+            key = "begin" if elapsed[1] == b"BEGIN IMMEDIATE" else "commit"
+            ns = round(float(elapsed[2]) * scale[elapsed[3]])
+        events += 1
+        assert events <= 250000 and 0 <= ns <= 120_000_000_000
+        groups[phase][key].append(ns)
+    assert events == messages[cuts[0]:].count(b"sqlite_writer_wait:")
+    assert groups["active"]["admission"]
+    def summarize(ns):
+        ns.sort()
+        return dict(n=len(ns), total_ns=sum(ns), ge50ms=sum(x >= 50_000_000 for x in ns),
+                    quantiles_ns=[ns[math.ceil(len(ns)*q)-1] if ns else None for q in (.5, .95, .99, 1.)])
+    return {k: {event: summarize(ns) for event, ns in data.items()} for k, data in groups.items()}
 
 
 def refusal_counts(messages):
@@ -1105,6 +1144,7 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
     clients = [(index, client) for index, (client, _) in enumerate(prepared) if client is not None]
     prepare_errors = Counter(error for _, error in prepared if error is not None)
     histories = [None] * count
+    log_cuts = []
     for i, (path, _, _, _) in clients:
         code, anchor = command(["git", "-C", path, "rev-parse", "HEAD"], env=GIT_ENV, timeout=args.timeout)
         assert not code and re.fullmatch("[0-9a-f]{40}", anchor.strip())
@@ -1124,6 +1164,7 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
         baseline_ticks, baseline_pages, baseline_own, baseline_pg = boundary(baseline)
         samples.append(baseline)
         rss_peak = max(rss_peak, baseline_pages * page_size)
+        log_cuts.append(traces[0].stat().st_size - offsets[0])
         started = time.monotonic()
         deadline = started + args.seconds
 
@@ -1251,6 +1292,7 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
             wait_until(deadline)
             boundary_lag = time.monotonic() - deadline
             samples.append(observe(pid, fixture.postmaster))
+            log_cuts.append(traces[0].stat().st_size - offsets[0])
             window, _, window_own, window_pg = boundary(samples[-1])
             queue_point()
             results = [p.result() for p in pending]
@@ -1263,6 +1305,7 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
                 sampler.join()
         after = time.monotonic()
         pre_drain = observe(pid, fixture.postmaster)
+        log_cuts.append(traces[0].stat().st_size - offsets[0])
         active, _, active_own, active_pg = boundary(pre_drain)
         drain_elapsed = 0
         queue_at_end = queue_final = None
@@ -1388,6 +1431,8 @@ def workload(fixture, operation, transport, count, pid, folder, io=None):
                    sqlx_statements_per_push=statements / successes if successes else None)
         if successes and not statements:
             raise BenchError("SQLx diagnostic logged no statements")
+    if not io.url:
+        row["writer_events"] = writer_events(messages, log_cuts)
     if pid and operation == "push" and successes and cpu is not None:
         children = cpu - server_own
         hooks = hook_cpu(hook_trace, hook_offset, end_us)
@@ -1694,7 +1739,7 @@ def main(args):
                 assert not code and re.fullmatch("[0-9a-f]{40}", seed.strip())
                 meta["seed"] = seed.strip()
                 meta["started_workers"] = started_workers(work / "server.log")
-                assert meta["started_workers"] == args.replay_workers == {"w2": 2, "w4": 4}[meta["build"]]
+                assert meta["started_workers"] == args.replay_workers == {"w1": 1, "w2": 2}[meta["build"]]
                 # Match each numbered writer to its real, accepted repository role.
                 membership = """SELECT count(*),count(*) FILTER (WHERE u.is_admin),
                        count(*) FILTER (WHERE u.id=r.owner_user_id),

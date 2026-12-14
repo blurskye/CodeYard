@@ -3,8 +3,8 @@ set -euo pipefail
 umask 077
 [[ $EUID != 0 && $ENGINE =~ ^(sqlite|postgres)$ && $LAYOUT =~ ^(isolated|branches)$ ]]
 case "$BUILD" in
+    w1) export WORKERS=1 ;;
     w2) export WORKERS=2 ;;
-    w4) export WORKERS=4 ;;
     *) exit 2 ;;
 esac
 assets=next
