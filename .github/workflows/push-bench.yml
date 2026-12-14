@@ -1,7 +1,7 @@
-name: Compare signed-in web and Git workloads on Codeyard and Gitea
+name: Measure Codeyard receive hook CPU on verified pushes
 on:
   push:
-    branches: [codeyard-forge-bench]
+    branches: [codeyard-hook-bench]
 
 permissions:
   contents: read
@@ -9,11 +9,11 @@ permissions:
 jobs:
   push:
     runs-on: ubuntu-24.04
-    timeout-minutes: 95
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        order: [forward, reverse, workflows]
+        order: [workflows]
         engine: [sqlite, postgres]
         first: [http, ssh]
     env:
@@ -51,33 +51,18 @@ jobs:
           sudo apt-get "${apt_opts[@]}" install -y --no-install-recommends "postgresql-$PG_MAJOR" "postgresql-client-$PG_MAJOR" "postgresql-$PG_MAJOR-jit"
           dpkg-query -W "postgresql-$PG_MAJOR" "postgresql-$PG_MAJOR-jit"
           test -s "/usr/lib/postgresql/$PG_MAJOR/lib/llvmjit.so"
-      - name: Pin upstream release and browser driver
+      - name: Pin browser driver
         run: |
           set -euo pipefail
-          curl --proto '=https' --proto-redir '=https' -fLsS --max-time 150 --retry 2 -o "$RUNNER_TEMP/gitea" https://github.com/go-gitea/gitea/releases/download/v28.4.0/gitea-28.4.0-linux-amd64
-          echo "154e775bd6bb589fc14cd93a689d8fbc64090aaa3ec537f0e3af298b13c6d386  $RUNNER_TEMP/gitea" | sha256sum --strict -c -
-          chmod 0500 "$RUNNER_TEMP/gitea"
-          "$RUNNER_TEMP/gitea" --version
           google-chrome --version
           /usr/bin/python3.12 -m venv "$RUNNER_TEMP/client"
           "$RUNNER_TEMP/client/bin/pip" install --require-hashes --only-binary=:all: -r push-bench/client/browser.txt
           echo "$RUNNER_TEMP/client/bin" >> "$GITHUB_PATH"
-          echo "GITEA_BIN=$RUNNER_TEMP/gitea" >> "$GITHUB_ENV"
       - name: Exercise signed-in Chrome, issues, and real Git clients
         working-directory: push-bench
         run: |
           set -euo pipefail
-          case "$DB_ORDER" in
-            forward) builds=(codeyard gitea) ;;
-            reverse) builds=(gitea codeyard) ;;
-            workflows) builds=(workflows) ;;
-            *) exit 2 ;;
-          esac
-          status=0
-          for name in "${builds[@]}"; do
-            BUILD="$name" bash run.sh || status=1
-          done
-          exit "$status"
+          BUILD=workflows bash run.sh
       - name: Upload measurements
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

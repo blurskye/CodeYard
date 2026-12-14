@@ -22,7 +22,6 @@ CY_CLIENT=$CY_SERVER
     taskset -pc $$
     free -h
     df -h /tmp
-    "$GITEA_BIN" --version
     google-chrome --version
     git --version
     python3 --version

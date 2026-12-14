@@ -295,6 +295,10 @@ def serving(args, work, url, output):
     env.update(WEBUI_DIST=os.environ["WEBUI_DIST"], CI_ACT_BINARY=str(tools / "act"),
                PATH=f"{tools}:{env['PATH']}", REPOS_PATH=str(state / "repos"),
                HOST_KEY_PATH=str(state / "host-key"))
+    if args.cpu_breakdown:
+        # Select the profiling launcher ahead of the copied Git. The launcher
+        # executes the real Git by absolute path and never sees client tokens.
+        env["PATH"] = f"{work}:{env['PATH']}"
     command_line = [tools / "codeyard", "serve"]
     pidfile = work / "server.pid"
     if args.perf_event:

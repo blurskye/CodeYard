@@ -213,7 +213,34 @@ def verify(client, anchor, receipts, folder):
         return tip
 
 
-def window(fixture, pages, io, run, folder, tips, attempts, name, count, web, seconds):
+def cpu_snapshot(pid):
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return [int(fields[i]) for i in (11, 12, 13, 14, 19)]
+
+
+def cpu_evidence(pid, start, trace, offset):
+    end = cpu_snapshot(pid)
+    assert start[4] == end[4]
+    assert all(a <= b for a,b in zip(start, end))
+    size = trace.stat().st_size
+    assert 0 < size-offset <= 8*1024*1024
+    pairs = {}
+    with trace.open("rb") as log:
+        log.seek(offset)
+        for line in log.read(size-offset).splitlines():
+            e = json.loads(line)
+            assert e["event"] == "codeyard_hook_cpu" and e["stage"] in ("startup","total")
+            assert all(type(e[k]) is int and e[k] >= 0 for k in ("pid","start_us","cpu_us"))
+            key = e["pid"],e["start_us"]
+            pair = pairs.setdefault(key, [])
+            assert len(pair) == (0 if e["stage"]=="startup" else 1)
+            pair.append(e["cpu_us"])
+    assert pairs and all(len(p)==2 and p[0]<=p[1] for p in pairs.values())
+    return dict(hz=os.sysconf("SC_CLK_TCK"), start=start, end=end,
+                callbacks=[[*key,*p] for key,p in pairs.items()])
+
+
+def window(fixture, pages, io, run, pid, folder, tips, attempts, name, count, web, seconds):
     stage(name)
     clients = []
     for idx in range(count):
@@ -225,6 +252,9 @@ def window(fixture, pages, io, run, folder, tips, attempts, name, count, web, se
     cursor = bench.run_rows(io) if ci else None
     row = dict(scenario=name, clients=count, seconds=seconds, pages=[], faults=[], queue=[], histories=[])
     data["rows"].append(row)
+    trace = fixture.work/"hook-cpu.jsonl"
+    offset = trace.stat().st_size
+    initial_cpu = cpu_snapshot(pid)
     begin = end = 0
     durations = defaultdict(list)
     local_attempts = {}
@@ -305,6 +335,7 @@ def window(fixture, pages, io, run, folder, tips, attempts, name, count, web, se
     row["events"] = [len(group) for group in accepted]
     row["drain"] = settle(io, run)
     row["wall"] = clock()-begin
+    row["cpu"] = cpu_evidence(pid, initial_cpu, trace, offset)
     attempts.update(local_attempts)
     row["writes"] = ledger(io, fixture.work, attempts)
     row["creates"] = len(local_attempts)
@@ -331,6 +362,8 @@ def window(fixture, pages, io, run, folder, tips, attempts, name, count, web, se
         assert Counter(tuple(r[:5]) for r in actual) == expected
         row["admissions"] = actual
     flat = [r for group in accepted for r in group]
+    if len(row["cpu"]["callbacks"]) != 3*len(flat):
+        errors.append(["unexpected callback count", len(row["cpu"]["callbacks"]), len(flat)])
     row["on"] = sum(r[1] for r in flat)
     row["late"] = len(flat)-row["on"]
     row["push"] = stats([r[3]/1000 for r in flat])
@@ -386,16 +419,12 @@ def main():
                     for i in range(5):
                         stage("warm-" + str(i))
                         browse(pages[i%3], fixture, i)
-                    cases = [("web", 0, True, 45), ("push1", 1, False, 30), ("push2", 2, False, 30),
-                             ("push8", 8, False, 60), ("mixed1", 1, True, 45), ("mixed2", 2, True, 45),
-                             ("mixed8", 8, True, 180), ("offered11", 8, True, 180)]
-                    if smoke:
-                        cases = [("mixed2", 2, True, 12)]
-                    elif ci:
-                        cases = cases[-2:]
+                    assert ci and not smoke and args.cpu_breakdown
+                    cases = [("push1", 1, False, 30), ("push2", 2, False, 30),
+                             ("push8", 8, False, 60), ("mixed8", 8, True, 60)]
                     for name, count, web, seconds in cases:
                         with tempfile.TemporaryDirectory(dir=work) as folder:
-                            window(fixture, pages, io, run, Path(folder), tips, attempts, name, count, web, seconds)
+                            window(fixture, pages, io, run, pid, Path(folder), tips, attempts, name, count, web, seconds)
                 finally:
                     browser.close()
     stage("complete")
