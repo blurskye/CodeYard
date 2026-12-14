@@ -57,6 +57,11 @@ probes = ["SELECT count(*) FROM post_receive_pushes WHERE repo_id=37",
 # preceding occurrence's new tip; other retained refs are unchanged.
 widths=(4,4,32,32,128,128,512,512)
 
+def detach(label, seq, repo=37):
+    if postgres or label not in ("split","combined"):return False
+    inv,plan,_,_=documents(seq,repo)
+    return len(encode({**inv,**plan}))>4096
+
 def documents(seq,repo):
     def oid(k):return hashlib.sha256(f"{repo}/{k}".encode()).hexdigest()[:40]
     n=widths[min(seq-hist-1,7)]
@@ -75,20 +80,27 @@ def encode(doc):return json.dumps(doc,separators=(',',':'),sort_keys=True)
 
 def batches(seq,repo,label):
     inv,plan,private,accepted=documents(seq,repo)
-    clean={**inv,**plan}
-    context=encode({**clean,**private})
+    side=detach(label,seq,repo)
+    clean={} if side else {**inv,**plan}
+    context=encode({**clean,**private} if label in ("compact","current") else clean)
     limit=len(encode(accepted))
-    reserve=limit+len(encode({**inv,**plan,**private}))
+    reserve=limit+len(encode({**inv,**plan,**private})) + (3 if side else int(label in ("split","combined")))
     assert reserve<40000
     identifier=f"10000000-0{seq}-4000-8000-{repo:012}"
     selection=f" WHERE id='{identifier}' AND sequence={seq}"
     def change(assign,condition):return f"UPDATE {table} SET {assign}{selection} AND {condition}"
+    extra="" if label in ("compact","current") else ",private_input"
+    val="" if label in ("compact","current") else f",'{encode(private)}'"
+    if side:
+        extra+=",plan_id"
+        val+=f",'{identifier}'"
     stage=[f"UPDATE repositories SET post_receive_sequence={seq},contribution_version=contribution_version+1 WHERE id={repo}",
-        f"""INSERT INTO {table}{cols}) SELECT '{identifier}',
-            r.id,r.owner_user_id,FALSE,{seq},'{context}',{reserve},{limit},{now},{now},'staged',TRUE
+        f"""INSERT INTO {table}{cols}{extra}) SELECT '{identifier}',
+            r.id,r.owner_user_id,FALSE,{seq},'{context}',{reserve},{limit},{now},{now},'staged',TRUE{val}
             FROM repositories r WHERE r.id={repo}""",
         f"UPDATE post_receive_repo_capacity SET pending=pending+1 WHERE repo_id={repo}",
         f"UPDATE post_receive_push_capacity SET pending=pending+1,bytes=bytes+{reserve} WHERE id={repo%16}"]
+    if side:stage.insert(1,f"INSERT INTO post_receive_plans(push_id,body) VALUES('{identifier}','{encode({**inv,**plan})}')")
     yield "stage",stage
     yield "publish",[change(f"publication_generation={seq},publication_shared_generation=1","state='staged'")]
     yield "seal",[change(f"accepted='{encode(accepted)}',accepted_at={now},state='ready',next_attempt_at={now}","state='staged'")]
@@ -104,15 +116,27 @@ def batches(seq,repo,label):
             INSERT INTO post_receive_effects(push_id,repo_id,kind,subject,created_at)
             SELECT p.id,p.repo_id,'step-'||i,'repository',{now}
             FROM {table} p CROSS JOIN n WHERE p.repo_id={repo} AND p.sequence={seq} AND p.state='ready'"""]
-    redact=f"context='{encode(clean)}'"
+    redact=f"context='{encode(clean)}'" if label in ("compact","current") else "private_input=NULL"
     yield "redact",[change(f"state='profiles',{redact},attempts=0,error_code=NULL,{release}",f"state='ready' AND lease_token='{prefix}'||id")]
     yield "profiles",[change(claim,"state='profiles' AND lease_token IS NULL")]
-    done=[change(f"state='done',context='{{}}',accepted='[]',reserved_bytes=1,{release}","state='profiles' AND lease_token='claim-'||id")]
+    unlink=",plan_id=NULL" if side else ""
+    done=[change(f"state='done',context='{{}}',accepted='[]',reserved_bytes=1{unlink},{release}","state='profiles' AND lease_token='claim-'||id")]
+    if side:done.append(f"DELETE FROM post_receive_plans WHERE push_id='{identifier}' AND EXISTS(SELECT 1 FROM {table} WHERE id='{identifier}' AND state='done')")
     yield "done",done
 
 def observe(run,seq,label,phase):
-    context,sealed=run(f"SELECT context,accepted FROM {table} WHERE repo_id=37 AND sequence={seq}").split('|')
-    doc=json.loads(context)
+    side=not postgres and label in ("split","combined")
+    auth="p.private_input" if label in ("split","combined") else "NULL"
+    payload="s.body" if side else "NULL"
+    join=" LEFT JOIN post_receive_plans s ON s.push_id=p.plan_id" if side else ""
+    if side:assert int(run("SELECT count(*) FROM post_receive_plans"))==(64 if phase!="done" and detach(label,seq) else 0)
+    if label in ("split","combined"):
+        assert int(run(f"SELECT count(*) FROM {table} WHERE private_input IS NOT NULL"))==(64 if phase in ("seal","retry") else 0)
+    context,private,body,sealed=run(f"""SELECT p.context,COALESCE({auth},'{{}}'),COALESCE({payload},'{{}}'),p.accepted
+        FROM {table} p{join} WHERE p.repo_id=37 AND p.sequence={seq}""").split('|')
+    sections=list(map(json.loads,[context,private,body]))
+    doc={k:v for section in sections for k,v in section.items()}
+    assert sum(map(len,sections))==len(doc)
     inv,plan,credentials,accepted=documents(seq,37)
     expected={**inv,**plan,**credentials}
     if phase=="redact":expected={**inv,**plan}
@@ -192,7 +216,8 @@ def sample(label, url, path, conn):
     if conn:
         conn.commit()
 
-    compact=label.startswith("bytes")
+    compact=label in ("combined","compact")
+    split=not postgres and label in ("split","combined")
     size=20 if compact else 40
     decode=("encode(oid,'hex')" if postgres else "lower(hex(oid))") if compact else "oid"
     def footprint():
@@ -280,6 +305,7 @@ def sample(label, url, path, conn):
         for sql in stage:conn.execute(sql)
         conn.rollback()
     assert run(check)==before
+    if split:assert run("SELECT count(*) FROM post_receive_plans")=="0"
     record["rollback"]=True
     # Exercise both changed projections and invalid-inventory handling.
     def pins(body, want):
@@ -300,12 +326,20 @@ def sample(label, url, path, conn):
     # Cancel one unsealed occurrence and cascade-delete another while live.
     stage=dict(batches(hist+rounds+1,37,label))["stage"]
     batch(stage)
-    cancel=[f"UPDATE {table} SET state='cancelled',context='{{}}',reserved_bytes=1 WHERE repo_id=37 AND state='staged'"]
+    if split:assert run("SELECT count(*) FROM post_receive_plans")==str(int(detach(label, hist+rounds+1)))
+    clear="" if label in ("compact","current") else ",private_input=NULL"
+    if split:clear+=",plan_id=NULL"
+    cancel=[f"UPDATE {table} SET state='cancelled',context='{{}}',reserved_bytes=1{clear} WHERE repo_id=37 AND state='staged'"]
+    if split:cancel.append(f"DELETE FROM post_receive_plans WHERE push_id IN (SELECT id FROM {table} WHERE repo_id=37 AND state='cancelled')")
     batch(cancel)
     assert run("SELECT count(*) FROM post_receive_object_pins")=="0"
     assert run("SELECT sum(pending) FROM post_receive_repo_capacity")=="0"
     assert run("SELECT sum(pending),sum(bytes) FROM post_receive_push_capacity")=="0|0"
+    if split:assert run("SELECT count(*) FROM post_receive_plans")=="0"
     batch(dict(batches(hist+rounds+2,37,label))["stage"])
+    if split:
+        assert run("SELECT count(*) FROM post_receive_plans")=="1"
+        assert run(f"SELECT count(*) FROM {table} p JOIN post_receive_plans s ON s.push_id=p.plan_id WHERE p.repo_id=37 AND p.state='staged'")=="1"
     assert run("SELECT count(*) FROM post_receive_object_pins")=="512"
     run("DELETE FROM repositories WHERE id=37")
     if conn:
@@ -315,6 +349,7 @@ def sample(label, url, path, conn):
     assert run("SELECT count(*) FROM post_receive_object_pins")=="0"
     assert run("SELECT sum(pending),sum(bytes) FROM post_receive_push_capacity")=="0|0"
     if conn:assert not run("PRAGMA foreign_key_check") and run("PRAGMA integrity_check(1)")=="ok"
+    if split:assert run("SELECT count(*) FROM post_receive_plans")=="0"
     record["cascade"]=True
     # A backlog of eight overlapping active receipts on one repository.
     # Check that LFS keeps multiplicity while backup/copy sees distinct OIDs.
@@ -342,6 +377,7 @@ def sample(label, url, path, conn):
     if conn:conn.commit()
     assert run("SELECT count(*) FROM post_receive_object_pins")=="0"
     assert run("SELECT sum(pending),sum(bytes) FROM post_receive_push_capacity")=="0|0"
+    record["detached"]=split
     # Outside the 512 timed occurrences. Run the same real triggers, but
     # generate the large synthetic inventory directly; never transfer a
     # multi-megabyte result. These are storage, not replay-policy checks.
@@ -351,21 +387,39 @@ def sample(label, url, path, conn):
         def pin(k):return hashlib.sha256(f"large/{k}".encode()).hexdigest()[:40]
         inventory=[pin(i) for i in range(n)]
         context=encode({"required_objects":inventory})
-        charge=len(context)+4096
+        charge=len(context)+4096+2*split
+        storage="{}" if split else context
         assert charge<4194304
         identifier=f"large-{seq}"
         pred=f" WHERE repo_id=39 AND id='{identifier}'"
+        extra=",plan_id" if split else ""
+        value=f",'{identifier}'" if split else ""
         stage=[f"UPDATE repositories SET post_receive_sequence={seq} WHERE id=39",
-            f"INSERT INTO {table}{cols}) VALUES('{identifier}',39,{actor},FALSE,{seq},'{context}',{charge},4096,{now},{now},'staged',TRUE)",
+            f"INSERT INTO {table}{cols}{extra}) VALUES('{identifier}',39,{actor},FALSE,{seq},'{storage}',{charge},4096,{now},{now},'staged',TRUE{value})",
             "UPDATE post_receive_repo_capacity SET pending=pending+1 WHERE repo_id=39",
             f"UPDATE post_receive_push_capacity SET pending=pending+1,bytes=bytes+{charge} WHERE id=7"]
+        if split:
+            assert run("SELECT count(*) FROM post_receive_plans")=="0"
+            stage.insert(1,f"INSERT INTO post_receive_plans(push_id,body) VALUES('{identifier}','{context}')")
         costs=[batch(stage)]
+        content="(SELECT body FROM post_receive_plans WHERE push_id=plan_id)" if split else "context"
         def retained():
+            assert run(f"SELECT length({content}) FROM {table}{pred}")==str(len(context))
+            if split:assert run("SELECT count(*) FROM post_receive_plans")=="1"
             assert run("SELECT sum(pending),sum(bytes) FROM post_receive_push_capacity")==f"1|{charge}"
             assert run("SELECT sum(pending) FROM post_receive_repo_capacity")=="1"
             assert run("SELECT count(*),min(length(oid)),max(length(oid)) FROM post_receive_object_pins WHERE repo_id=39")==(
                 f"{n}|{size}|{size}" if n<=70000 else "1|0|0")
         retained()
+        if split:
+            for sql,why in [(f"UPDATE post_receive_plans SET body='{{}}' WHERE push_id='{identifier}'","cannot edit replay plan"),
+                            (f"UPDATE {table} SET plan_id=NULL{pred}","invalid plan transition"),
+                            (f"DELETE FROM post_receive_plans WHERE push_id='{identifier}'","FOREIGN KEY constraint failed")]:
+                try:
+                    with conn:conn.execute(sql)
+                except sqlite3.IntegrityError as e:assert str(e)==why
+                else:raise AssertionError('lost immutable plan')
+                retained()
         costs.append(batch([f"UPDATE {table} SET state='dead',error_code='attempt_limit',attempts=5{pred} AND state='staged'"]))
         retained()
         assert run(f"SELECT count(*) FROM {table}{pred} AND state='dead' AND accepted IS NULL")=="1"
@@ -384,7 +438,11 @@ def sample(label, url, path, conn):
             end="done"
         else:
             end="cancelled"
-        costs.append(batch([f"UPDATE {table} SET state='{end}',context='{{}}',reserved_bytes=1{pred} AND state='dead'"]))
+        unlink=",plan_id=NULL" if split else ""
+        terminal=[f"UPDATE {table} SET state='{end}',context='{{}}',reserved_bytes=1{unlink}{pred} AND state='dead'"]
+        if split:terminal.append(f"DELETE FROM post_receive_plans WHERE push_id='{identifier}'")
+        costs.append(batch(terminal))
+        if split:assert run("SELECT count(*) FROM post_receive_plans")=="0"
         assert run(f"SELECT count(*) FROM {table}{pred} AND state='{end}'")=="1"
         assert run("SELECT count(*) FROM post_receive_object_pins")=="0"
         assert run("SELECT sum(pending),sum(bytes) FROM post_receive_push_capacity")=="0|0"
