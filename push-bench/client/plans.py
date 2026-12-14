@@ -320,8 +320,11 @@ def sample(work,url,conn,mode):
             corruption('orphan','INSERT INTO '+charges+' VALUES(0,1,1)')
         # An intentionally uneven distribution: all three repositories
         # hash to the same shard, plus an organization with the same ID.
+        # The cascade phase deleted org 1. Use a new org sharing repo 33's scope ID.
+        tx(["INSERT INTO organizations(id,name) VALUES(33,'rebuild-org')"])
+        assert run("SELECT id FROM organizations WHERE name='rebuild-org'")=='33'
         tx([populate(1,220,'1','skewA'),populate(1,220,'17','skewB'),
-            populate(1,220,'33','skewC'),populate(1,52,'1','skewD',True)])
+            populate(1,220,'33','skewC'),populate(1,52,'33','skewD',True)])
         rebuild_case('skew',712)
         if postgres:
             assert run('SELECT pending FROM '+charges+' WHERE id=1')=='712'
