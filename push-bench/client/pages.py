@@ -43,7 +43,7 @@ def interaction(page, home, issues, title, mode, upstream):
         return dict(path="hidden-menu")
     tab.wait_for(state="visible")
     ready = monotonic()
-    trace = startup(page, upstream)
+    trace = startup(page, upstream) if mode == "settled" else None
 
     def transition(reply):
         if reply.url != issues:
@@ -124,8 +124,18 @@ def wasm_cost(profile, base, forge, reverse):
     import re
 
     assert re.fullmatch(r'http://127\.0\.0\.1:[0-9]+', base)
-    path = '/assets/3190b1d9d887913d75953fc17dad9309/assets/codeyard_bg-dxh90a73356606fa8f1.wasm'
-    digest = 'd25fe7d5152f080c0e43ae2cafdccff97878d48b6f3bb4f2aae769edd84c7f8d'
+    root = Path(os.environ["WEBUI_DIST"])
+    generation = (root / "current").read_text().strip()
+    assert re.fullmatch(r"[a-f0-9]{32}", generation)
+    folder = root / "assets" / generation
+    sidecar, = (folder / "assets").glob("*.wasm.gz")
+    binary = sidecar.with_suffix("")
+    path = "/" + binary.relative_to(root).as_posix()
+    assert re.fullmatch(r"/assets/[0-9a-f]{32}/assets/[\w.-]+\.wasm", path)
+    assert 0 < binary.stat().st_size <= 64 << 20
+    digest = sha256(binary.read_bytes()).hexdigest()
+    forge.data["module"] = dict(sha256=digest, size=binary.stat().st_size,
+                                gzip=sidecar.stat().st_size, generation=generation)
     # Same public module, separate from browser timing. Decode every
     # response and require the signed-in fixture's exact pinned module.
     orders = list(permutations(('identity', 'gzip', 'br')))
@@ -147,7 +157,7 @@ def wasm_cost(profile, base, forge, reverse):
                 status, mime, first, elapsed, size, encoding = text.split()
                 assert status == '200' and mime == 'application/wasm'
                 assert encoding == ('[]' if accept == 'identity' else '['+accept+']')
-                assert module.stat().st_size == 10712911 and sha256(module.read_bytes()).hexdigest() == digest
+                assert module.stat().st_size == binary.stat().st_size and sha256(module.read_bytes()).hexdigest() == digest
                 trials.append(dict(encoding=accept, size=int(size), ms=1000*float(elapsed),
                                    first=1000*float(first), cpu_ticks=after['app_ticks']-before['app_ticks']))
                 forge.checkpoint()
@@ -169,11 +179,34 @@ def measure(browser, signed_in, fixture, profile, titles, forge):
         issues = forge.documents(fixture, 5*n + 4)[1]
         with fresh_tab(browser, states[n % 3], True, forge.observe_unavailable) as page:
             observe_ready(page, issues, forge.upstream)
+            codings = []
+
+            def module_response(response):
+                if urlsplit(response.url).path.endswith(".wasm"):
+                    assert response.status == 200
+                    codings.append(response.headers.get("content-encoding", "identity"))
+
+            page.on("response", module_response)
             for cache in ('cold', 'warm'):
+                codings.clear()
                 result = interaction(page, home, issues, titles[n], 'settled', forge.upstream)
-                rows.append(dict(slot=n, cache=cache, **result))
+                if not forge.upstream:
+                    assert len(codings) == 1
+                rows.append(dict(slot=n, cache=cache, codings=list(codings), **result))
                 forge.checkpoint()
     profile.end()
+    for mode in ('nojs', 'early'):
+        forge.stage('click-' + mode)
+        profile.start('click-' + mode)
+        rows = profile.row['clicks'] = []
+        for n in order:
+            home = forge.documents(fixture, 5*n)[1]
+            issues = forge.documents(fixture, 5*n + 4)[1]
+            with fresh_tab(browser, states[n % 3], mode != 'nojs', forge.observe_unavailable) as page:
+                result = interaction(page, home, issues, titles[n], mode, forge.upstream)
+                rows.append(dict(slot=n, **result))
+                forge.checkpoint()
+        profile.end()
     if not forge.upstream:
         forge.stage('module')
         wasm_cost(profile, fixture.base, forge, reverse)

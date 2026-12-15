@@ -2,8 +2,9 @@
 set -euo pipefail
 umask 077
 [[ $EUID != 0 && $ENGINE =~ ^(sqlite|postgres)$ && $LAYOUT =~ ^(isolated|branches)$ ]]
-[[ $BUILD =~ ^(codeyard|wait|gitea|workflows)$ ]]
+[[ $BUILD =~ ^(codeyard|probe|gitea|workflows)$ ]]
 assets=next
+if [[ $BUILD == probe ]]; then assets=probe; fi
 export out="$PWD/results/$BUILD-$ENGINE"
 mkdir -p results
 mkdir "$out"
@@ -34,7 +35,7 @@ CY_CLIENT=$CY_SERVER
 [[ $(nproc) == 4 ]]
 sha256sum --strict -c inputs.sha256
 gzip -dc "$assets/codeyard.gz" > "$work/codeyard"
-tar xzf "$assets/runtime.tar.gz" -C "$work"
+tar xzf probe/runtime.tar.gz -C "$work"
 chmod 0500 "$work/codeyard" "$work/act"
 cp "$assets/runtime.sha256" inputs.sha256 "$out/"
 (cd "$work"; sha256sum --strict -c "$out/runtime.sha256")

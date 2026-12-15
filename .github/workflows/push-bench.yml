@@ -1,4 +1,4 @@
-name: Trace browser startup and measure module delivery
+name: Compare packaged and dynamic WebAssembly delivery
 on:
   push:
     branches: [codeyard-page-startup]
@@ -69,8 +69,8 @@ jobs:
         run: |
           set -euo pipefail
           case "$DB_ORDER" in
-            forward) builds=(codeyard gitea) ;;
-            reverse) builds=(gitea codeyard) ;;
+            forward) builds=(codeyard gitea probe) ;;
+            reverse) builds=(probe gitea codeyard) ;;
             *) exit 2 ;;
           esac
           status=0
