@@ -749,9 +749,17 @@ def refusal_counts(messages):
             continue
         if event == "replay":
             clean = re.sub(rb"\x1b\[[0-9;]*m", b"", line)
-            match = re.search(rb"\bWARN\s+codeyard_git_storage::repositories::post_receive::worker: post-receive replay failed\b", clean)
-            label = replay_label(clean[match.end():]) if match else "warn_unclassified"
-            counts[label] += 1
+            # receive_perf=debug enters the worker's #[instrument] span.
+            # Keep the module, event and field vocabulary exact in both modes.
+            match = re.search(
+                rb"\bWARN\s+(?:(replay):\s+)?codeyard_git_storage::repositories::"
+                rb"post_receive::worker: post-receive replay failed\b", clean)
+            if not match:
+                counts["warn_envelope"] += 1
+                counts["warn_unclassified"] += 1
+                continue
+            counts["worker_span" if match[1] else "worker_plain"] += 1
+            counts[replay_label(clean[match.end():])] += 1
             continue
         if event == "discussion":
             labels = ("commit_uncertain", "write_deadline", "elapsed", "pool_timeout",
