@@ -266,6 +266,7 @@ def serving(args, work, url, output):
         env.update(LD_PRELOAD=str(args.sqlite_io_library.resolve()),
                    CODEYARD_BENCH_IO_COUNTERS=str(counter),
                    RUST_LOG="warn,sqlite_writer_wait=debug")
+    env["RUST_LOG"] += ",browse_outcome=info"
     if args.count_statements:
         env["RUST_LOG"] += ",sqlx::query=debug"
     sampler_env = {}
@@ -396,7 +397,10 @@ def queue_query(age_ms):
         "(SELECT count(*) FROM repository_writes WHERE finished=0), "
         "(SELECT count(*) FROM local_state), "
         "(SELECT count(*) FROM local_state WHERE dirty), "
-        "(SELECT count(*) FROM local_state WHERE stale) FROM post_receive_pushes "
+        "(SELECT count(*) FROM local_state WHERE stale), "
+        "(SELECT count(*) FROM notification_fanout WHERE state='pending' AND event_kind='dependency_tip'), "
+        "(SELECT count(*) FROM notification_fanout WHERE state='pending' AND event_kind IS DISTINCT FROM 'dependency_tip'), "
+        "(SELECT count(*) FROM notification_fanout WHERE state='dead') FROM post_receive_pushes "
         f"WHERE {PENDING_PUSH} OR state='dead'"
     )
 
@@ -522,7 +526,8 @@ class DatabaseIo:
             def query():
                 with closing(sqlite3.connect(uri, uri=True, timeout=1)) as connection:
                     try:
-                        count, age, dead, *self.index = connection.execute(SQLITE_QUEUE).fetchone()
+                        count, age, dead, *inventory = connection.execute(SQLITE_QUEUE).fetchone()
+                        self.index, self.fanout = inventory[:4], inventory[4:]
                     except sqlite3.OperationalError:
                         return 1, ""
                     return 0, f"{count}|{age}|{dead}"
@@ -530,22 +535,26 @@ class DatabaseIo:
             def query():
                 code, output = self.pg.query(POSTGRES_QUEUE, timeout=10)
                 fields = output.strip().split("|")
-                if code or len(fields) != 7 + len(QUEUE_BREAKDOWN):
+                if code or len(fields) != 10 + len(QUEUE_BREAKDOWN):
                     return 1, ""
                 if not all(re.fullmatch(r"[0-9]+", value) for value in fields[3:]):
                     return 1, ""
                 self.index = list(map(int, fields[3:7]))
-                self.queue_counts = list(map(int, fields[7:]))
+                self.fanout = list(map(int, fields[7:10]))
+                self.queue_counts = list(map(int, fields[10:]))
                 if str(sum(self.queue_counts[:5])) != fields[0]:
                     return 1, ""
                 return 0, "|".join(fields[:3])
         result = queue_sample(query)
         if self.index[1] != 9 or not all(type(v) is int and 0 <= v <= 9 for v in self.index):
             raise BenchError("unexpected repository inventory")
+        tips, ordinary, failed = self.fanout
+        if not (0 <= tips <= 9 and 0 <= ordinary <= 10000 and failed >= 0):
+            raise BenchError("invalid notification inventory")
         return result
 
     def unfinished(self):
-        return self.index != [0, 9, 0, 0]
+        return self.index != [0, 9, 0, 0] or any(self.fanout[:2])
 
     def difference(self, before, after):
         start, old_syncs, old_wait, log_start = before

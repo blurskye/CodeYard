@@ -63,10 +63,10 @@ def settle(io, run):
     samples = []
     while clock() < end:
         count, age, dead = io.pending()
-        samples.append([count, age, dead, *io.index])
+        samples.append([count, age, dead, *io.index, *io.fanout])
         if not count and not io.unfinished():
-            assert not dead
-            return {"method": "queue, unfinished writes, local index", "samples": samples}
+            assert not dead and not io.fanout[2]
+            return {"method": "queue, unfinished writes, local index, dependency wakes, user fanout", "samples": samples}
         time.sleep(.25)
     raise bench.BenchError("Codeyard queue did not drain")
 
@@ -94,6 +94,32 @@ def login(browser, fixture, user):
     return page
 
 
+# Reject unrecognised values instead of forwarding server text into the report.
+OUTCOME_FIELDS = {
+    "route": "repo tree file history issues other",
+    "request": "navigation head prefetch other",
+    "stage": "request database chrome target commit tree folders commits readme references history preview confirm migration cache store render discussion unknown",
+    "source": "request config session load_database metadata browse_metadata store_error confirm migration cache render discussion generic unknown",
+    "cause": "request internal database storage_node sessions_busy authority busy conflict invalid not_found missing_path unavailable response_too_large timeout cache_busy render_busy inconsistent unknown",
+    "refusal": "none snapshot_busy_exhausted snapshot_timeout directory_timeout copy_admission directory_moved git_timeout head_lease settings_marker ref_publication_marker head_fences_query settings_pending ref_publication_pending head_reservation_timeout head_reservation_query head_reserved cache_admission preview_timeout",
+}
+
+OUTCOME_LINE = re.compile(
+    rb"(?:[0-9T:Z.+-]{20,40} +)?INFO +browse_outcome: browse unavailable "
+    + b" ".join((field+"=("+values.replace(" ","|")+")").encode("ascii")
+                for field,values in OUTCOME_FIELDS.items())
+)
+
+
+def outcome_key(line):
+    if b"browse_outcome:" not in line:
+        return None
+    match = OUTCOME_LINE.fullmatch(re.sub(rb"\x1b\[[0-9;]*m",b"",line))
+    if not match:
+        raise ValueError("unexpected browser outcome format")
+    return b":".join(match.groups()).decode("ascii")
+
+
 # Only closed categories and counts leave the disposable fixture. A matching
 # repository and interval is correlation, not proof of the failing request.
 def refusals(log, start, stop, target):
@@ -102,8 +128,12 @@ def refusals(log, start, stop, target):
         source.seek(start)
         chunk = source.read(stop-start)
     assert len(chunk)==stop-start
-    hits = Counter()
+    hits, outcomes = Counter(), Counter()
     for line in chunk.splitlines():
+        key = outcome_key(line)
+        if key is not None:
+            outcomes[key] += 1
+            continue
         if b"head_read_refusal" not in line:
             continue
         fields = re.sub(rb"\x1b\[[0-9;]*m",b"",line).split(b"head_read_refusal",1)[1]
@@ -111,7 +141,7 @@ def refusals(log, start, stop, target):
         which = re.search(rb'\brepo_id=(?:Some\()?([0-9]{1,19})\b',fields)
         key = "same" if which and int(which[1])==target else "other" if which else "unknown"
         hits[key+":"+(why[1].decode() if why else "unknown")] += 1
-    return dict(hits)
+    return dict(hits), dict(outcomes)
 
 
 def browse(page, fixture, i):
@@ -122,8 +152,11 @@ def browse(page, fixture, i):
     response = page.goto(url, wait_until="load")
     if not upstream:
         stop = log.stat().st_size
+        elapsed = round((clock()-start)*1000,2)
+        heads, outcomes = refusals(log,before,stop,fixture.repo_ids[repo])
         data["overlap"].append([data["stage"],i,label,response.status if response else 0,
-                                round((clock()-start)*1000,2),refusals(log,before,stop,fixture.repo_ids[repo])])
+                                elapsed,heads])
+        data["outcomes"].append(outcomes)
     if not response or response.status != 200 or response.url != url:
         status = response.status if response else 0
         reason = "other"
@@ -341,6 +374,7 @@ def window(profile, fixture, pages, io, run, folder, tips, attempts, name, count
                 if not upstream:
                     entry.extend(io.pending())
                     entry.extend(io.index)
+                    entry.extend(io.fanout)
                 row["queue"].append(entry)
                 sample += 5
             if web and clock() >= begin + index*1.5:
@@ -488,6 +522,7 @@ def main():
     data["document_failures"] = []
     data["classified"] = []
     data["overlap"] = []
+    data["outcomes"] = []
     assert os.environ["SUITE"] == "profile" and not ci
     args = bench.parse_args()
     assert len(os.sched_getaffinity(0)) == 4 and args.repositories == 8 and args.users == 3
@@ -560,7 +595,7 @@ def main():
                         log = work / "server.log"
                         end = log.stat().st_size
                         assert end<=128*1024*1024
-                        total = Counter()
+                        total, outcomes = Counter(), Counter()
                         offset = 0
                         while offset<end:
                             with log.open("rb") as src:
@@ -568,9 +603,12 @@ def main():
                                 part = src.read(min(8*1024*1024,end-offset))
                             length = len(part) if offset+len(part)==end else part.rfind(b"\n")+1
                             assert length>0
-                            total.update(refusals(log,offset,offset+length,-1))
+                            heads, pages_failed = refusals(log,offset,offset+length,-1)
+                            total.update(heads)
+                            outcomes.update(pages_failed)
                             offset += length
                         data["total_refusals"] = dict(total)
+                        data["total_outcomes"] = dict(outcomes)
                 finally:
                     browser.close()
     stage("complete")
