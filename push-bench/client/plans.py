@@ -1,4 +1,4 @@
-"""Disposable full-schema Codeyard discussion thread access diagnostic."""
+"""Disposable full-schema Codeyard discussion order, late hydration and partial indexes diagnostic."""
 from contextlib import closing
 from pathlib import Path
 import subprocess as sp
@@ -138,14 +138,16 @@ def sample(work,url,conn,mode):
         return value
     cases=[('empty',3,None,0),('tiny',2,None,0),('root',1,None,0),('deep',1,None,15000),
            ('hot',1,1,0),('hot-deep',1,1,8000),('single',1,2,0),('absent',1,16000,0)]
-    modes=['baseline','ordered','cover']
+    modes=['cover','partial']
     for mode in (reversed(modes) if reverse else modes):
-        tx(['DROP INDEX discussion_comments_thread',config[engine][mode],'ANALYZE discussion_comments'])
-        size=int(run("SELECT pg_relation_size('discussion_comments_thread')" if postgres else
-                     "SELECT sum(pgsize) FROM dbstat WHERE name='discussion_comments_thread'"))
-        assert size>0
-        result['sizes'][mode]=size
-        variants=['prior','split'] if mode=='baseline' else [mode]
+        tx(['DROP INDEX discussion_comments_thread','DROP INDEX discussion_comments_reply',
+            'DROP INDEX IF EXISTS discussion_comments_parent',*config[engine][mode],'ANALYZE discussion_comments'])
+        names=['thread','reply']+(['parent'] if mode=='partial' else [])
+        sizes=[int(run(f"SELECT pg_relation_size('discussion_comments_{n}')" if postgres else
+                       f"SELECT sum(pgsize) FROM dbstat WHERE name='discussion_comments_{n}'")) for n in names]
+        assert min(sizes)>0
+        result['sizes'][mode]=sizes
+        variants=['page','leading','narrow'] if mode=='cover' else ['page','narrow']
         for name,disc,parent,offset in (reversed(cases) if reverse else cases):
             ids=(range(32769,32777) if disc==2 else range(1,16385) if disc==1 and parent is None
                  else range(16385,24577) if parent==1 else [24577] if parent==2 else [])
@@ -153,13 +155,13 @@ def sample(work,url,conn,mode):
             keys=sorted(ids,key=lambda i:(32*(i//32)+((i*7)%32)//4,i))[offset:offset+32]
             for variant in (reversed(variants) if reverse else variants):
                 stages=[]
-                kind='prior' if variant=='prior' else 'root' if parent is None else 'reply'
+                kind='root' if parent is None else 'reply'
                 args=[disc] if kind=='root' else [disc,parent]
-                counts=probe('count',config[kind]['count'],args)
+                counts=probe('count',config[kind]['count' if variant=='page' else 'filtered'],args)
                 assert counts==expected,(name,variant,counts,expected)
-                page=probe('page',config[kind]['page'],args+[32,offset])
+                page=probe('page',config[kind][variant],args+[32,offset])
                 assert page==keys,(name,variant,page,keys)
-                result['samples'].append(dict(name=name,variant=variant,counts=counts,ids=page,stages=stages))
+                result['samples'].append(dict(name=name,variant=mode+"-"+variant,counts=counts,ids=page,stages=stages))
         print(engine,mode,len(result['samples']),flush=True)
 
 

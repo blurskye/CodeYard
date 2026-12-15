@@ -1,24 +1,38 @@
 {
   "postgres": {
-    "baseline": "CREATE INDEX discussion_comments_thread ON discussion_comments(discussion_id,reply_to_id,id)",
-    "cover": "CREATE INDEX discussion_comments_thread ON discussion_comments(discussion_id,reply_to_id,created_at,id) INCLUDE (is_deleted)",
-    "ordered": "CREATE INDEX discussion_comments_thread ON discussion_comments(discussion_id,reply_to_id,created_at,id)"
-  },
-  "prior": {
-    "count": "SELECT COUNT(*) AS slots, COUNT(CASE WHEN NOT is_deleted THEN 1 END) AS live FROM discussion_comments WHERE discussion_id=$1 AND (reply_to_id=$2 OR (reply_to_id IS NULL AND $2 IS NULL))",
-    "page": "SELECT * FROM discussion_comments WHERE discussion_id=$1 AND (reply_to_id=$2 OR (reply_to_id IS NULL AND $2 IS NULL)) ORDER BY created_at,id LIMIT $3 OFFSET $4"
+    "cover": [
+      "CREATE INDEX discussion_comments_thread ON discussion_comments(discussion_id,reply_to_id,created_at,id) INCLUDE (is_deleted)",
+      "CREATE INDEX discussion_comments_reply ON discussion_comments(reply_to_id)"
+    ],
+    "partial": [
+      "CREATE INDEX discussion_comments_thread ON discussion_comments(discussion_id,created_at,id) INCLUDE (is_deleted) WHERE reply_to_id IS NULL",
+      "CREATE INDEX discussion_comments_reply ON discussion_comments(reply_to_id,discussion_id,created_at,id) INCLUDE (is_deleted) WHERE reply_to_id IS NOT NULL",
+      "CREATE INDEX discussion_comments_parent ON discussion_comments(discussion_id)"
+    ]
   },
   "reply": {
     "count": "SELECT COUNT(*) AS slots, COUNT(CASE WHEN NOT is_deleted THEN 1 END) AS live FROM discussion_comments WHERE discussion_id=$1 AND reply_to_id=$2",
+    "filtered": "SELECT COUNT(*) AS slots, COUNT(*) FILTER (WHERE NOT is_deleted) AS live FROM discussion_comments WHERE discussion_id=$1 AND reply_to_id=$2",
+    "leading": "SELECT * FROM discussion_comments WHERE discussion_id=$1 AND reply_to_id=$2 ORDER BY reply_to_id,created_at,id LIMIT $3 OFFSET $4",
+    "narrow": "WITH picked AS MATERIALIZED (SELECT id,created_at FROM discussion_comments WHERE discussion_id=$1 AND reply_to_id=$2 ORDER BY reply_to_id,created_at,id LIMIT $3 OFFSET $4) SELECT c.* FROM picked p JOIN discussion_comments c ON c.id=p.id ORDER BY p.created_at,p.id",
     "page": "SELECT * FROM discussion_comments WHERE discussion_id=$1 AND reply_to_id=$2 ORDER BY created_at,id LIMIT $3 OFFSET $4"
   },
   "root": {
     "count": "SELECT COUNT(*) AS slots, COUNT(CASE WHEN NOT is_deleted THEN 1 END) AS live FROM discussion_comments WHERE discussion_id=$1 AND reply_to_id IS NULL",
+    "filtered": "SELECT COUNT(*) AS slots, COUNT(*) FILTER (WHERE NOT is_deleted) AS live FROM discussion_comments WHERE discussion_id=$1 AND reply_to_id IS NULL",
+    "leading": "SELECT * FROM discussion_comments WHERE discussion_id=$1 AND reply_to_id IS NULL ORDER BY reply_to_id,created_at,id LIMIT $2 OFFSET $3",
+    "narrow": "WITH picked AS MATERIALIZED (SELECT id,created_at FROM discussion_comments WHERE discussion_id=$1 AND reply_to_id IS NULL ORDER BY reply_to_id,created_at,id LIMIT $2 OFFSET $3) SELECT c.* FROM picked p JOIN discussion_comments c ON c.id=p.id ORDER BY p.created_at,p.id",
     "page": "SELECT * FROM discussion_comments WHERE discussion_id=$1 AND reply_to_id IS NULL ORDER BY created_at,id LIMIT $2 OFFSET $3"
   },
   "sqlite": {
-    "baseline": "CREATE INDEX discussion_comments_thread ON discussion_comments(discussion_id,reply_to_id,id)",
-    "cover": "CREATE INDEX discussion_comments_thread ON discussion_comments(discussion_id,reply_to_id,created_at,id,is_deleted)",
-    "ordered": "CREATE INDEX discussion_comments_thread ON discussion_comments(discussion_id,reply_to_id,created_at)"
+    "cover": [
+      "CREATE INDEX discussion_comments_thread ON discussion_comments(discussion_id,reply_to_id,created_at,id,is_deleted)",
+      "CREATE INDEX discussion_comments_reply ON discussion_comments(reply_to_id)"
+    ],
+    "partial": [
+      "CREATE INDEX discussion_comments_thread ON discussion_comments(discussion_id,created_at,id,is_deleted) WHERE reply_to_id IS NULL",
+      "CREATE INDEX discussion_comments_reply ON discussion_comments(reply_to_id,discussion_id,created_at,id,is_deleted) WHERE reply_to_id IS NOT NULL",
+      "CREATE INDEX discussion_comments_parent ON discussion_comments(discussion_id)"
+    ]
   }
 }
