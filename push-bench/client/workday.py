@@ -121,9 +121,19 @@ def observe(page, home, number, title, upstream, mode):
                                r.request.headers.get("x-codeyard-navigation") == "navigate")) as pending:
         link.click()
     assert pending.value.status == 200
-    page.get_by_text(f"Revision note {number} for the command migration.", exact=False).first.wait_for(state="visible")
+    # Authors may have an earlier, hidden copy in the edit form. Require
+    # the entire opening paragraph of the rendered description on both sites.
+    marker = f"Revision note {number} for the command migration."
+    paragraph = page.locator("p:visible").filter(has_text=re.compile(r"^\s*" + re.escape(marker) + r"\s*$"))
+    paragraph.wait_for(state="visible")
     assert page.url == target
     visible = monotonic_ns()
+    assert paragraph.inner_text().strip() == marker
+    # Record what the old first-match locator selected outside the timed interval.
+    matches = page.get_by_text(marker, exact=False)
+    result["matches"] = matches.count()
+    result["first_match_visible"] = matches.first.is_visible()
+    result["first_match_editor"] = matches.first.evaluate("e => e.closest('textarea,details:not([open])') !== null")
     result["detail_ns"] = visible-detail
     if result["path"] != "hidden-menu":
         result["task_ns"] = visible-start
