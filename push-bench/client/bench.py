@@ -260,6 +260,8 @@ def serving(args, work, url, output):
             env[key] = str(value)
     if not url and os.environ.get("BUILD") == "writer-diagnostics":
         env["RUST_LOG"] += ",sqlite_writer_wait=debug"
+    if not url and os.environ.get("SUITE") == "profile":
+        env["RUST_LOG"] += ",receive_perf=debug"
     if args.count_db_io and not url:
         counter = work / "db-io.bin"
         counter.write_bytes(bytes(24))
@@ -520,14 +522,18 @@ class DatabaseIo:
         lsn, syncs = result.split("|")
         return lsn, int(syncs), None, None
 
-    def pending(self):
+    def pending(self, *, sqlite_snapshot=None):
         if not self.url:
             uri = (self.counter.parent / "state" / "gitserv.db").as_uri() + "?mode=ro"
             def query():
                 with closing(sqlite3.connect(uri, uri=True, timeout=1)) as connection:
                     try:
+                        if sqlite_snapshot is not None:
+                            connection.execute("BEGIN")
                         count, age, dead, *inventory = connection.execute(SQLITE_QUEUE).fetchone()
                         self.index, self.fanout = inventory[:4], inventory[4:]
+                        if sqlite_snapshot is not None:
+                            sqlite_snapshot(connection, count + dead)
                     except sqlite3.OperationalError:
                         return 1, ""
                     return 0, f"{count}|{age}|{dead}"

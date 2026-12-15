@@ -281,7 +281,8 @@ def checkpoint():
 
 
 def stats(times):
-    return {"n": len(times), "ms": bench.latency(list(times)), "under50": sum(t < .05 for t in times)}
+    return {"n": len(times), "ms": bench.latency(list(times)),
+            "under1": sum(t < .001 for t in times), "under50": sum(t < .05 for t in times)}
 
 
 def verify(client, anchor, receipts, folder):
@@ -296,6 +297,86 @@ def verify(client, anchor, receipts, folder):
         bench.require(bench.git("-C", verify_path, "fsck", "--connectivity-only", "--no-dangling", tip,
                                 timeout=60), "verification connectivity")
         return tip
+
+
+# Only the first unresolved publication can hold up ordered replay. Profile
+# work still occupies a slot, but does not block the next publication.
+CAPACITY = """
+WITH work AS MATERIALIZED (
+    SELECT repo_id, sequence, state, reserved_bytes, attempts,
+           state='dead' AND accepted IS NULL AS unresolved,
+           substr(id,1,13)='search-index:' AS search,
+           coalesce(lease_until > strftime('%Y-%m-%dT%H:%M:%f000Z','now'),0) AS leased,
+           next_attempt_at > strftime('%Y-%m-%dT%H:%M:%f000Z','now') AS delayed
+    FROM post_receive_pushes
+    WHERE state IN ('prepared','staged','ready','profiles','dead')
+    LIMIT 2049
+), ranked AS (
+    SELECT *, min(sequence) FILTER (WHERE NOT search AND
+        (state IN ('staged','ready') OR unresolved)) OVER (PARTITION BY repo_id) AS first_seq
+    FROM work
+)
+SELECT r.id, coalesce(c.pending,0),
+       count(*) FILTER (WHERE NOT search), coalesce(sum(reserved_bytes) FILTER (WHERE NOT search),0),
+       count(*) FILTER (WHERE search),
+       count(*) FILTER (WHERE NOT search AND state='prepared'),
+       count(*) FILTER (WHERE NOT search AND state='staged'),
+       count(*) FILTER (WHERE NOT search AND state='profiles'),
+       count(*) FILTER (WHERE NOT search AND state='dead'),
+       count(*) FILTER (WHERE NOT search AND state='ready'),
+       coalesce(max(CASE WHEN sequence=first_seq AND state='ready' THEN
+           CASE WHEN leased THEN 1 WHEN delayed THEN 2 ELSE 3 END END),0),
+       coalesce(max(attempts) FILTER (WHERE sequence=first_seq),0)
+FROM repositories r
+LEFT JOIN post_receive_repo_capacity c ON c.repo_id=r.id
+LEFT JOIN ranked p ON p.repo_id=r.id
+GROUP BY r.id LIMIT 10
+"""
+
+
+def capacity_snapshot(conn, total, fixture):
+    # Reconcile both budget layers against actual work, including dead letters.
+    # Preserve fixture order without exporting database IDs or job contents.
+    slots = {fixture.repo_ids[path.split("/")[1]]: i for i, path in enumerate(fixture.repos)}
+    assert len(slots) == 8 and total <= 2048
+    repos = [None] * 9
+    deadline = clock() + 1
+    conn.set_progress_handler(lambda: int(clock() >= deadline), 10000)
+    for repo, reserved, used, size, search, prepared, staged, profiles, dead, ready, head, tries in conn.execute(CAPACITY):
+        i = slots.get(repo, 8)
+        assert repos[i] is None and reserved == used == prepared + staged + profiles + dead + ready
+        repos[i] = dict(reserved=reserved, bytes=size, search=search, prepared=prepared, staged=staged,
+                        profiles=profiles, dead=dead, ready=ready,
+                        head=("none", "leased", "delayed", "due")[head], attempts=tries)
+    assert all(repos)
+    pending, size = conn.execute("SELECT pending,bytes FROM post_receive_push_usage").fetchone()
+    search, = conn.execute("SELECT search_pending FROM post_receive_capacity WHERE id=1").fetchone()
+    assert [pending, size, search] == [sum(r[k] for r in repos) for k in ("reserved", "bytes", "search")]
+    assert total == pending + search
+    return repos
+
+
+def admission_events(log, start, stop):
+    # The typed refusal is emitted inside reserve_push. Do not infer the
+    # rejecting limit from an earlier or later utilization sample.
+    assert 0 <= start <= stop and stop - start <= 64 * 1024**2
+    events = Counter(repo_limit=0, global_limit=0, admission_waits=0)
+    with log.open("rb") as f:
+        f.seek(start)
+        while f.tell() < stop:
+            messages = f.read(min(1024**2, stop - f.tell()))
+            if f.tell() < stop:
+                length = messages.rfind(b"\n") + 1
+                assert length > 0
+                f.seek(length - len(messages), 1)
+                messages = messages[:length]
+            events.update(bench.refusal_counts(messages))
+            events["repo_limit"] += messages.count(b"post_receive_repo_limit")
+            events["global_limit"] += messages.count(b"post_receive_global_limit")
+            events["admission_waits"] += messages.count(b"receive admission wait")
+            events["refused"] += messages.count(b"receive intent refused")
+    assert events["repo_limit"] + events["global_limit"] == events["refused"]
+    return events
 
 
 def window(profile, fixture, pages, io, run, folder, tips, attempts, name, count, web, seconds):
@@ -315,6 +396,14 @@ def window(profile, fixture, pages, io, run, folder, tips, attempts, name, count
     local_attempts = {}
     throttle = name == "offered11"
     errors = row["faults"]
+    diagnostic = not upstream and not io.url
+    if diagnostic:
+        row["capacity"] = []
+        row["failed_at"] = [None] * count
+        log_start = io.server_log.stat().st_size
+
+    def sample_capacity(conn, total):
+        row["capacity"].append(capacity_snapshot(conn, total, fixture))
 
     profile.start(name)
 
@@ -345,6 +434,8 @@ def window(profile, fixture, pages, io, run, folder, tips, attempts, name, count
             status = bench.git("-C", path, "push", "--porcelain", remote, f"HEAD:{ref}", env=env, timeout=60)
             after = clock()
             if status != "ok":
+                if diagnostic:
+                    row["failed_at"][index] = round(after - begin, 5)
                 errors.append(["push", index, serial, status, round((after-before)*1000, 2)])
                 break
             accepted.append((oid(path), after <= end, ci and serial % 4 == 0,
@@ -372,7 +463,7 @@ def window(profile, fixture, pages, io, run, folder, tips, attempts, name, count
             if sample < end and clock() >= sample:
                 entry = [round(clock()-begin, 4), Path("/proc/stat").read_text().splitlines()[0]]
                 if not upstream:
-                    entry.extend(io.pending())
+                    entry.extend(io.pending(sqlite_snapshot=sample_capacity if diagnostic else None))
                     entry.extend(io.index)
                     entry.extend(io.fanout)
                 row["queue"].append(entry)
@@ -394,10 +485,16 @@ def window(profile, fixture, pages, io, run, folder, tips, attempts, name, count
     row["drain"] = settle(io, run)
     row["wall"] = clock()-begin
     profile.end()
+    if diagnostic:
+        row["admission_events"] = admission_events(io.server_log, log_start, io.server_log.stat().st_size)
+        # Reconcile the drained counters too, outside the timed interval.
+        io.pending(sqlite_snapshot=sample_capacity)
+        row["after_drain"] = row["capacity"].pop()
     attempts.update(local_attempts)
     row["writes"] = ledger(io, fixture.work, attempts)
     row["creates"] = len(local_attempts)
     row["api"] = {k: stats(v) for k,v in durations.items()}
+    row["api_ms"] = {k: [t * 1000 for t in v] for k, v in durations.items()}
     if row["writes"] != ({"ack:once": len(attempts)} if attempts else {}):
         errors.append(["issue-ledger"])
     if web and (len(row["pages"]) != math.ceil(seconds/1.5) or len(local_attempts) != math.ceil(seconds/5)):
