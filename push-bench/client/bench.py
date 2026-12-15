@@ -228,7 +228,7 @@ def trace_wrapper(work, wall, process_profile, git_usage_library, sampler_env, *
 
 
 @contextmanager
-def serving(args, work, url, output):
+def serving(args, work, url, output, *, read_wait_ms=None):
     if not args.binary:
         yield args.url.rstrip("/"), args.ssh_base, None
         return
@@ -258,6 +258,9 @@ def serving(args, work, url, output):
                        ("DATABASE_POOL_SIZE", args.postgres_pool)):
         if value is not None:
             env[key] = str(value)
+    if read_wait_ms is not None:
+        assert type(read_wait_ms) is int and read_wait_ms in (0, 500)
+        env["POST_RECEIVE_READ_WAIT_MS"] = str(read_wait_ms)
     if not url and os.environ.get("BUILD") == "writer-diagnostics":
         env["RUST_LOG"] += ",sqlite_writer_wait=debug"
     if os.environ.get("SUITE") == "profile":

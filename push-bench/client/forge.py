@@ -28,7 +28,7 @@ ci = build == "workflows"
 wire = os.environ["FIRST"]
 smoke = os.environ["SUITE"] == "smoke"
 out = Path(os.environ["out"])
-assert __debug__ and sys.flags.isolated and build in ("gitea", "codeyard", "workflows")
+assert __debug__ and sys.flags.isolated and build in ("gitea", "codeyard", "wait", "workflows")
 assert wire in ("http", "ssh")
 data = dict(build=build, wire=wire, database=os.environ["ENGINE"], smoke=smoke,
             sha=os.environ["GITHUB_SHA"], run=os.environ["GITHUB_RUN_ID"], rows=[])
@@ -51,7 +51,9 @@ def server(work, url, args):
         with gitea.serve(work, url, stage) as service:
             yield service
     else:
-        with bench.serving(args, work, url, work) as (base, ssh, pid):
+        # Both Codeyard arms use the same binary and a fresh data directory.
+        data["read_wait_ms"] = {"codeyard": 0, "wait": 500}[build]
+        with bench.serving(args, work, url, work, read_wait_ms=data["read_wait_ms"]) as (base, ssh, pid):
             yield base, ssh, pid, bench.local_account, None
 
 

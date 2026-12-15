@@ -1,4 +1,4 @@
-name: Profile signed-in document costs on Codeyard and Gitea
+name: Compare bounded replay handoff with zero wait and Gitea
 on:
   push:
     branches: [codeyard-read-refusals]
@@ -68,8 +68,8 @@ jobs:
         run: |
           set -euo pipefail
           case "$DB_ORDER" in
-            forward) builds=(codeyard gitea) ;;
-            reverse) builds=(gitea codeyard) ;;
+            forward) builds=(codeyard gitea wait) ;;
+            reverse) builds=(wait gitea codeyard) ;;
             *) exit 2 ;;
           esac
           status=0

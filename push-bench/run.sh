@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 [[ $EUID != 0 && $ENGINE =~ ^(sqlite|postgres)$ && $LAYOUT =~ ^(isolated|branches)$ ]]
-[[ $BUILD =~ ^(codeyard|gitea|workflows)$ ]]
+[[ $BUILD =~ ^(codeyard|wait|gitea|workflows)$ ]]
 assets=next
 export out="$PWD/results/$BUILD-$ENGINE"
 mkdir -p results
