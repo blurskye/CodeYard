@@ -1,7 +1,7 @@
-name: Compare packaged and dynamic WebAssembly delivery
+name: Measure signed-in hydration stages on cold and return visits
 on:
   push:
-    branches: [codeyard-page-startup]
+    branches: [codeyard-page-hydration]
 
 permissions:
   contents: read

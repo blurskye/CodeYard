@@ -18,6 +18,54 @@ def fresh_tab(browser, state, scripts, observe):
         context.close()
 
 
+def observe_hydration(page, marked):
+    # Diagnostic only, after the ordinary runs. Keep the native promise and
+    # never retain imported values, arguments, page content or responses.
+    page.add_init_script("""
+        (() => {
+            if (window !== top) return;
+            const events = [], tasks = [];
+            const append = list => {
+                for (const task of list)
+                    if (tasks.length < 64) tasks.push([task.startTime, task.duration]);
+            };
+            const observer = new PerformanceObserver(list => append(list.getEntries()));
+            observer.observe({type: 'longtask', buffered: true});
+            window.__readHydrationTimes = () => {
+                append(observer.takeRecords());
+                return {events, tasks};
+            };
+            if (!%s) return;
+            const stream = WebAssembly.instantiateStreaming;
+            WebAssembly.instantiateStreaming = function(response, imports) {
+                const glue = imports?.['./codeyard_bg.js'];
+                if (glue) {
+                    const names = {
+                        __wbindgen_init_externref_table: 'start',
+                        __wbg_getElementById_cc94972b404e4eaa: 'lookup',
+                        __wbg_initialize_6d1129af221f598b: 'initialize',
+                        __wbg_hydrate_9015c87a434d814e: 'hydrate'
+                    };
+                    for (const [key, name] of Object.entries(names)) {
+                        const original = glue[key];
+                        if (typeof original !== 'function') continue;
+                        glue[key] = function(...args) {
+                            const begin = performance.now();
+                            const result = Reflect.apply(original, this, args);
+                            if (events.length < 64)
+                                events.push([name, begin, performance.now()]);
+                            return result;
+                        };
+                    }
+                    events.push(['stream', performance.now(), performance.now()]);
+                }
+                return Reflect.apply(stream, this, arguments);
+            };
+        })();
+    """ % ("true" if marked else "false"))
+
+
+
 def interaction(page, home, issues, title, mode, upstream):
     # Use the real anchor. In the early trial Chrome may follow it before
     # hydration. Only a verified same-document transition counts as hydrated.
@@ -210,3 +258,18 @@ def measure(browser, signed_in, fixture, profile, titles, forge):
     if not forge.upstream:
         forge.stage('module')
         wasm_cost(profile, fixture.base, forge, reverse)
+
+        forge.stage('hydration')
+        rows = forge.data['hydration'] = []
+        for n in order:
+            home = forge.documents(fixture, 5*n)[1]
+            issues = forge.documents(fixture, 5*n + 4)[1]
+            for marked in ((False, True) if (n + reverse) % 2 == 0 else (True, False)):
+                with fresh_tab(browser, states[n % 3], True, forge.observe_unavailable) as page:
+                    observe_ready(page, issues, False)
+                    observe_hydration(page, marked)
+                    for cache in ('cold', 'warm'):
+                        result = interaction(page, home, issues, titles[n], 'settled', False)
+                        observed = page.evaluate("window.__readHydrationTimes()")
+                        rows.append(dict(slot=n, cache=cache, marked=marked, **observed, **result))
+                        forge.checkpoint()
