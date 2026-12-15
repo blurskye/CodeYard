@@ -1,5 +1,5 @@
 """Signed-in document timing and real repository-to-issues navigation, without load generators."""
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import contextmanager
 from time import monotonic
 from urllib.parse import urljoin, urlsplit
 
@@ -43,6 +43,7 @@ def interaction(page, home, issues, title, mode, upstream):
         return dict(path="hidden-menu")
     tab.wait_for(state="visible")
     ready = monotonic()
+    trace = startup(page, upstream)
 
     def transition(reply):
         if reply.url != issues:
@@ -71,54 +72,108 @@ def interaction(page, home, issues, title, mode, upstream):
     def elapsed(a, b):
         return round((b-a)*1000, 3)
 
-    return dict(path="document" if native else "model", ready_ms=elapsed(start, ready),
+    return dict(trace=trace, path="document" if native else "model", ready_ms=elapsed(start, ready),
                 click_ms=elapsed(click, visible), total_ms=elapsed(start, visible))
+
+
+# A test-only observer timestamps the actual DOM mutation before the driver
+# notices it. Do not intercept fetches or export URLs, cookies or DOM text.
+def observe_ready(page, issues, upstream):
+    import json
+    selector = ('overflow-menu[data-ready] a[href="' + urlsplit(issues).path + '"]'
+                if upstream else '#dioxus-root[data-hydrated="true"]')
+    page.add_init_script("""
+        (() => {
+            const tracker = new MutationObserver(() => {
+                if (document.querySelector(%s)) {
+                    performance.mark('bench-mounted');
+                    tracker.disconnect();
+                }
+            });
+            tracker.observe(document, {subtree: true, attributes: true,
+                attributeFilter: ['data-ready', 'data-hydrated']});
+        })();
+    """ % json.dumps(selector))
+
+
+def startup(page, upstream):
+    trace = page.evaluate("""() => {
+        const [nav] = performance.getEntriesByType('navigation');
+        const markers = performance.getEntriesByName('bench-mounted');
+        const resources = performance.getEntriesByType('resource');
+        const wasm = resources.filter(r => new URL(r.name).pathname.endsWith('.wasm'));
+        return {first: nav.responseStart, html: nav.responseEnd,
+            dom: nav.domContentLoadedEventEnd, load: nav.loadEventEnd,
+            marks: markers.length, mounted: markers[0]?.startTime,
+            sampled: performance.now(), wasm: wasm.map(r => ({
+                start: r.startTime, first: r.responseStart, end: r.responseEnd,
+                transfer: r.transferSize, encoded: r.encodedBodySize, decoded: r.decodedBodySize
+            }))};
+    }""")
+    assert trace['marks'] == 1 and trace['mounted'] > 0
+    assert len(trace['wasm']) == (0 if upstream else 1)
+    return trace
+
+
+def wasm_cost(profile, base, forge, reverse):
+    from pathlib import Path
+    from hashlib import sha256
+    from subprocess import check_output
+    from tempfile import TemporaryDirectory
+    from itertools import permutations
+    import re
+
+    assert re.fullmatch(r'http://127\.0\.0\.1:[0-9]+', base)
+    path = '/assets/3190b1d9d887913d75953fc17dad9309/assets/codeyard_bg-dxh90a73356606fa8f1.wasm'
+    digest = 'd25fe7d5152f080c0e43ae2cafdccff97878d48b6f3bb4f2aae769edd84c7f8d'
+    # Same public module, separate from browser timing. Decode every
+    # response and require the signed-in fixture's exact pinned module.
+    orders = list(permutations(('identity', 'gzip', 'br')))
+    if reverse:
+        orders.reverse()
+    trials = forge.data['module_cost'] = []
+    with TemporaryDirectory() as tmp:
+        module = Path(tmp)/'asset'
+        for order in orders:
+            for accept in order:
+                before = forge.bench.observe(profile.pid, profile.postmaster)
+                text = check_output([
+                    'curl', '-q', '-fsS', '--noproxy', '*', '--max-time', '20',
+                    '--max-filesize', '16000000', '--compressed', '-H', 'Accept-Encoding: '+accept,
+                    '-o', module, '-w', '%{http_code} %{content_type} %{time_starttransfer} '
+                    '%{time_total} %{size_download} [%header{content-encoding}]', base+path,
+                ], text=True, timeout=25)
+                after = forge.bench.observe(profile.pid, profile.postmaster)
+                status, mime, first, elapsed, size, encoding = text.split()
+                assert status == '200' and mime == 'application/wasm'
+                assert encoding == ('[]' if accept == 'identity' else '['+accept+']')
+                assert module.stat().st_size == 10712911 and sha256(module.read_bytes()).hexdigest() == digest
+                trials.append(dict(encoding=accept, size=int(size), ms=1000*float(elapsed),
+                                   first=1000*float(first), cpu_ticks=after['app_ticks']-before['app_ticks']))
+                forge.checkpoint()
 
 
 def measure(browser, signed_in, fixture, profile, titles, forge):
     states = [page.context.storage_state() for page in signed_in]
     for page in signed_in:
         page.context.close()
+    reverse = os.environ["DB_ORDER"] == "reverse"
     order = list(range(8))
-    if os.environ["DB_ORDER"] == "reverse":
+    if reverse:
         order.reverse()
-    # Cold means an empty browser cache, not a fresh server or database.
-    for cold in (True, False):
-        for scripts in (True, False):
-            phase = ("cold" if cold else "warm") + ("-chrome" if scripts else "-nojs")
-            with ExitStack() as stack:
-                def tab(n):
-                    return fresh_tab(browser, states[n % 3], scripts, forge.observe_unavailable)
-
-                if not cold:
-                    tabs = [stack.enter_context(tab(n)) for n in range(3)]
-                    for n, page in enumerate(tabs):
-                        forge.stage("warmup")
-                        forge.browse(page, fixture, 5*n)
-                for route in (0, 4):
-                    name = phase + "-" + forge.documents(fixture, route)[0]
-                    forge.stage(name)
-                    profile.start(name)
-                    visits = profile.row["pages"] = []
-                    for _ in range(1 if cold else 4):
-                        for n in order:
-                            with tab(n) if cold else nullcontext(tabs[n % 3]) as page:
-                                visits.append(forge.browse(page, fixture, 5*n + route))
-                                if route == 4:
-                                    page.get_by_role("link", name=titles[n], exact=True).first.wait_for(state="visible")
-                    profile.end()
-                    forge.checkpoint()
-
-    for mode in ("nojs", "early", "settled"):
-        forge.stage("click-" + mode)
-        profile.start(forge.data["stage"])
-        clicks = profile.row["clicks"] = []
-        for n in order:
-            with fresh_tab(browser, states[n % 3], mode != "nojs", forge.observe_unavailable) as page:
-                home = forge.documents(fixture, 5*n)[1]
-                issues = forge.documents(fixture, 5*n + 4)[1]
-                result = interaction(page, home, issues, titles[n], mode, forge.upstream)
-                clicks.append(dict(slot=n, **result))
+    forge.stage('startup')
+    profile.start('startup')
+    rows = profile.row['clicks'] = []
+    for n in order:
+        home = forge.documents(fixture, 5*n)[1]
+        issues = forge.documents(fixture, 5*n + 4)[1]
+        with fresh_tab(browser, states[n % 3], True, forge.observe_unavailable) as page:
+            observe_ready(page, issues, forge.upstream)
+            for cache in ('cold', 'warm'):
+                result = interaction(page, home, issues, titles[n], 'settled', forge.upstream)
+                rows.append(dict(slot=n, cache=cache, **result))
                 forge.checkpoint()
-        profile.end()
-        forge.checkpoint()
+    profile.end()
+    if not forge.upstream:
+        forge.stage('module')
+        wasm_cost(profile, fixture.base, forge, reverse)

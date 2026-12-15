@@ -1,7 +1,7 @@
-name: Measure signed-in repository loads and issue navigation against Gitea
+name: Trace browser startup and measure module delivery
 on:
   push:
-    branches: [codeyard-page-load]
+    branches: [codeyard-page-startup]
 
 permissions:
   contents: read
@@ -64,7 +64,7 @@ jobs:
           "$RUNNER_TEMP/client/bin/pip" install --require-hashes --only-binary=:all: -r push-bench/client/browser.txt
           echo "$RUNNER_TEMP/client/bin" >> "$GITHUB_PATH"
           echo "GITEA_BIN=$RUNNER_TEMP/gitea" >> "$GITHUB_ENV"
-      - name: Measure document loads and signed-in issue navigation
+      - name: Verify settled clicks with empty and warm browser caches
         working-directory: push-bench
         run: |
           set -euo pipefail
