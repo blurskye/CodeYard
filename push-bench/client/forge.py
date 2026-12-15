@@ -589,10 +589,35 @@ class Profile:
         if self.monitor:
             self.row["stats"] = self.stats()
 
+    def navigation(self, response):
+        """Close one diagnostic interval before asking Chrome for delivery timing."""
+        self.end()
+        assert response.status == 200
+        assert response.finished() is None
+        request = response.request
+        native = request.is_navigation_request()
+        if not native:
+            assert not upstream and request.headers.get("x-codeyard-navigation") == "navigate"
+        mime = response.headers["content-type"].split(";")[0]
+        assert mime == ("text/html" if native else "application/vnd.codeyard.page+json")
+        timing = request.timing
+        self.row.update(path="document" if native else "model",
+                        start=timing["requestStart"], headers=timing["responseStart"],
+                        end=timing["responseEnd"], encoding=response.headers.get("content-encoding", "identity"))
+
     def stats(self):
         # Fixed labels only. Keep query contents, parameters and credentials
         # inside the disposable database. Tags can overlap; totals count once.
         tags = {
+            "projects": "project_items", "readable_ids": "select r.id from repositories r left join viewer",
+            "viewer": "viewer as materialized", "source_item": "source as (",
+            "native": "as native_session", "candidate": "candidate as materialized",
+            "features": "repository_features", "acl": "effective_repo_access",
+            "author": "author_id", "relationship": "issue_relationship", "attributes": "issue_field",
+            "discussion": "issue_comment", "branch": "issue_branch", "suggestions": "issue_suggestion",
+            "labels": "issue_labels", "assignees": "issue_assignees", "pins": "pinned_",
+            "issue_ref": "issue_id", "releases": "releases", "forks": "fork_networks",
+            "by_id": "select * from repositories_with_live_engagement where id = ",
             "page": "as personal_fork", "scope": "live_repo_access",
             "badge": "notifications", "inbox": "notification_inbox",
             "session": "sessions", "actor": "users", "repo": "repositories",
@@ -689,7 +714,7 @@ def main():
                     pages = [login(browser, fixture, user) for user in fixture.accounts]
                     if os.environ.get("WORKDAY") == "1":
                         from workday import measure
-                        measure(browser, pages, fixture, io, run, sys.modules[__name__])
+                        measure(browser, pages, fixture, io, run, sys.modules[__name__], pid)
                         assert audit_tips(io, fixture, tips) == data["initial_tips"]
                         stage("complete")
                         return 0

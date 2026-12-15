@@ -18,7 +18,7 @@ def fresh_tab(browser, state, scripts, observe):
         context.close()
 
 
-def interaction(page, home, issues, title, mode, upstream, number=1):
+def interaction(page, home, issues, title, mode, upstream, number=1, profile=None, prefix=""):
     # Use the real anchor. In the early trial Chrome may follow it before
     # hydration. Only a verified same-document transition counts as hydrated.
     start = monotonic()
@@ -43,6 +43,9 @@ def interaction(page, home, issues, title, mode, upstream, number=1):
         return dict(path="hidden-menu")
     tab.wait_for(state="visible")
     ready = monotonic()
+    if profile:
+        profile.navigation(response)
+        profile.start(prefix + "issues")
 
     def transition(reply):
         if reply.url != issues:
@@ -67,6 +70,9 @@ def interaction(page, home, issues, title, mode, upstream, number=1):
     else:
         assert not upstream and mode != "nojs" and mime == "application/vnd.codeyard.page+json"
         assert page.locator('#dioxus-root[data-hydrated="true"]').count() == 1
+
+    if profile:
+        profile.navigation(reply)
 
     def elapsed(a, b):
         return round((b-a)*1000, 3)

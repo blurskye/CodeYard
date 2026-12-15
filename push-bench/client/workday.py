@@ -104,9 +104,9 @@ def issue(f, repo, author, reader, number):
     return title, written-start, monotonic_ns()-written
 
 
-def observe(page, home, number, title, upstream, mode):
+def observe(page, home, number, title, upstream, mode, profile=None, prefix=""):
     start = monotonic_ns()
-    result = interaction(page, home, home + "/issues", title, mode, upstream, number)
+    result = interaction(page, home, home + "/issues", title, mode, upstream, number, profile, prefix)
     if result["path"] == "hidden-menu":
         assert upstream and mode == "nojs"
         # A direct visit checks content, but is never counted as a successful click.
@@ -115,6 +115,8 @@ def observe(page, home, number, title, upstream, mode):
     target = home + "/issues/" + str(number)
     link = page.get_by_role("link", name=title, exact=True).first
     assert urljoin(page.url, link.get_attribute("href")) == target
+    if profile:
+        profile.start(prefix + "detail")
     detail = monotonic_ns()
     with page.expect_response(lambda r: r.url == target and
                               (r.request.is_navigation_request() or
@@ -129,6 +131,8 @@ def observe(page, home, number, title, upstream, mode):
     assert page.url == target
     visible = monotonic_ns()
     assert paragraph.inner_text().strip() == marker
+    if profile:
+        profile.navigation(pending.value)
     # Record what the old first-match locator selected outside the timed interval.
     matches = page.get_by_text(marker, exact=False)
     result["matches"] = matches.count()
@@ -140,7 +144,7 @@ def observe(page, home, number, title, upstream, mode):
     return result
 
 
-def measure(browser, pages, f, io, run, forge):
+def measure(browser, pages, f, io, run, forge, pid):
     states = [page.context.storage_state() for page in pages]
     for page in pages:
         page.context.close()
@@ -247,6 +251,28 @@ def measure(browser, pages, f, io, run, forge):
                 number = START + {"repeat": 0, "edit": turn+1, "readback": 4}[phase]
                 for role, index, _ in roles:
                     visit(tabs[role], role, index, "settled", phase, number)
+        # Extra diagnostic passes after the original readback. Reset and read counters
+        # between steps, so these timings must never be used for the two-click grade.
+        forge.stage("step-diagnostics")
+        profile = forge.Profile(pid, io)
+        for turn in range(6):
+            for role, index, account in roles:
+                prefix = f"{turn}/{role}/"
+                page = tabs[role]
+                home = f.base + "/" + repos[index]
+                number = START + 4
+                profile.start(prefix + "home")
+                checked = observe(page, home, number, titles[index], forge.upstream, "settled",
+                                  profile, prefix)
+                assert checked["path"] == ("document" if forge.upstream else "model")
+                profile.start(prefix + "api")
+                _, seen = f.accounts[account].rest(f.base, "GET", f"/repos/{repos[index]}/issues/{number}")
+                profile.end()
+                assert seen["number"] == number and seen["title"] == titles[index]
+                assert seen["body"].splitlines()[0] == f"Revision note {number} for the command migration."
+                assert seen["user"]["login"] == f.accounts[index].name
+            forge.checkpoint()
+
         forge.stage("revoke")
         f.accounts[1].rest(f.base, "DELETE", grant, expected=(204,))
         reader = tabs["reader"]

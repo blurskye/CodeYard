@@ -1,7 +1,7 @@
-name: Check private project workflows against Gitea
+name: Trace signed-in home, list, issue detail and API steps
 on:
   push:
-    branches: [codeyard-page-workday]
+    branches: [codeyard-workday-steps]
 
 permissions:
   contents: read

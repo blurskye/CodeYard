@@ -31,3 +31,22 @@ task even when a direct URL still works. Never assign it a time.
   change that only wins on the smaller diagnostic as unproven. Exercise SSO,
   placement changes and sustained load separately; these projects use local
   sessions on one host. This workload cannot qualify a release.
+
+## Step diagnostics
+
+After the normal readback and before revoking the reader, repeat the settled
+two-click task six times per role. Follow each with a REST read as that same
+viewer. Bracket home, list, detail and API separately. Verify the same title,
+description, identity and destination. Keep both orders and engines. Use
+only the original binaries, browser assets, settings and database policies.
+
+These extra passes are **diagnostics only**. Observing the server, resetting
+PostgreSQL counters and reading the results between clicks perturbs timing.
+Intervals include background work, subrequests and driver overhead. Browser
+timings are Chrome request start to response headers and end; unavailable
+fields remain missing. Process CPU is estimated from procfs ticks. Counters
+cover all top-level SQL for the disposable database; planning and execution
+are sums, not a critical path. Report the busiest statement families by ID
+and fixed markers. No query text, parameters or private content is exported.
+Use the [uninterrupted control](https://github.com/blurskye/CodeYard/actions/runs/49610751716)
+for the end-to-end comparison and drain check.
