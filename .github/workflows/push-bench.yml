@@ -1,4 +1,4 @@
-name: Measure signed-in repository loads and issue navigation against Gitea
+name: Compare a single page optimization with baseline and Gitea
 on:
   push:
     branches: [codeyard-page-load]
@@ -69,8 +69,8 @@ jobs:
         run: |
           set -euo pipefail
           case "$DB_ORDER" in
-            forward) builds=(codeyard gitea) ;;
-            reverse) builds=(gitea codeyard) ;;
+            forward) builds=(codeyard gitea probe) ;;
+            reverse) builds=(probe gitea codeyard) ;;
             *) exit 2 ;;
           esac
           status=0
