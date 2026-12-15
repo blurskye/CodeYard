@@ -1,4 +1,4 @@
-"""Disposable full-schema Codeyard ordered unread probe and planning diagnostic."""
+"""Disposable full-schema Codeyard discussion thread access diagnostic."""
 from contextlib import closing
 from pathlib import Path
 import subprocess as sp
@@ -59,36 +59,29 @@ def sample(work,url,conn,mode):
         "INSERT INTO post_receive_repo_capacity(repo_id,pending) SELECT id,0 FROM repositories"])
     assert run("SELECT count(*),min(id),max(id) FROM repositories")=="64|1|64"
     result['version']=version
-    # The reference build supplies the schema. Apply the exact blocker view
-    # and supporting indexes from the candidate before timing either path.
-    tx(config[engine])
-    assert run("SELECT count(*) FROM notifications")=="0"
-    cases=['empty','read','one','dense','withdrawn','tail','missing','scoped']
-    def seed(i,name):
-        count=0 if name=='empty' else 2048
-        actor=f"badge-{i}"
-        yield f"INSERT INTO users(username) VALUES('{actor}')"
-        if not count:return
-        unread=dict(read=0,one=1,dense=512,withdrawn=512,tail=513,missing=513,scoped=512)[name]
-        base=i*10000
-        flag="i>1536" if name in ('tail','withdrawn') else "FALSE"
-        occurrence="'test:'||i" if name=='missing' else 'NULL'
-        occurrence=f"CASE WHEN i>1536 THEN {occurrence} END" if name=='missing' else occurrence
-        scope='1+(i-1)%64' if name=='scoped' else '0'
-        repo=scope if name=='scoped' else 'NULL'
-        yield f"""WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{count})
-            INSERT INTO notifications(id,user_id,repo_id,scope_repository_id,kind,title,read_at,withdrawn_at,occurrence)
-            SELECT {base}+i,u.id,{repo},{scope},'test','fixture',
-                CASE WHEN i<={count-unread} THEN CURRENT_TIMESTAMP END,
-                CASE WHEN {flag} THEN CURRENT_TIMESTAMP END,{occurrence}
-            FROM n JOIN users u ON u.username='{actor}'"""
-    tx([q for i,name in enumerate(cases,1) for q in seed(i,name)])
-    tx(["ANALYZE notifications","ANALYZE users","ANALYZE repositories"])
-    assert run("SELECT COUNT(*) FROM notifications")=="14336"
+    assert run("SELECT count(*) FROM discussion_comments")=="0"
+    def insert(start,count,disc,parent):
+        # Monotone chunks with ties and slightly out-of-order events within each chunk.
+        second="((i/32)*32+((i*7)%32)/4)"
+        stamp=(f"TIMESTAMPTZ '2024-01-01T00:00:00Z' + {second}*INTERVAL '1 second'" if postgres else
+               f"strftime('%Y-%m-%dT%H:%M:%f000Z','2024-01-01','+'||{second}||' seconds')")
+        return f"""WITH RECURSIVE n(i) AS (SELECT {start} UNION ALL SELECT i+1 FROM n WHERE i<{start+count-1})
+            INSERT INTO discussion_comments(id,discussion_id,author_id,body,reply_to_id,is_deleted,created_at)
+            SELECT i,{disc},u.id,CASE WHEN i%13=0 THEN '' ELSE '{'x'*160}' END,{parent},i%13=0,{stamp}
+            FROM n JOIN users u ON u.username='bench0'"""
+    tx(["INSERT INTO discussion_categories(id,repo_id,name,slug,emoji,description) VALUES(1,1,'General','general','x','')",
+        """INSERT INTO discussions(id,repo_id,number,title,body,author_id,category_id)
+           SELECT i,1,i,'Thread','',u.id,1 FROM (SELECT 1 AS i UNION ALL SELECT 2 UNION ALL SELECT 3) n
+           JOIN users u ON u.username='bench0'""",
+        insert(1,16384,1,'NULL'),insert(16385,8192,1,'1'),insert(24577,8192,1,'i-24575'),
+        insert(32769,8,2,'NULL')])
+    assert run("SELECT count(*),min(id),max(id) FROM discussion_comments")=="32776|1|32776"
+    if postgres:run('VACUUM (ANALYZE) discussion_comments')
+    result['sizes']={}
     def probe(label,sql,args):
         if postgres:
             statement="PREPARE q("+",".join(["bigint"]*len(args))+") AS "+sql+";"
-            execute="EXECUTE q("+",".join(map(str,args))+")"
+            execute="EXECUTE q("+",".join(('NULL' if x is None else str(x) for x in args))+")"
             paths=[work/f"plan-{j}" for j in range(12)]
             batch=[statement]
             for path in paths:
@@ -102,19 +95,22 @@ def sample(work,url,conn,mode):
                 assert 10<path.stat().st_size<2**22
                 plans.append(json.loads(path.read_bytes())[0])
                 path.unlink()
+            def walk(node):
+                yield node
+                for child in node.get('Plans',[]):yield from walk(child)
             def used(node):
                 if node.get('Actual Loops') and 'Index Name' in node:yield node['Index Name']
                 for child in node.get('Plans',[]):yield from used(child)
             last=plans[-1]["Plan"]
             item=dict(label=label,counters=counters,indexes=sorted(set(used(last))),
                       times=[[p["Planning Time"],p["Execution Time"]] for p in plans],
+                      nodes=[n["Node Type"] for n in walk(last) if n.get("Actual Loops")],
                       hits=[p["Plan"]["Shared Hit Blocks"] for p in plans],
                       reads=[p["Plan"]["Shared Read Blocks"] for p in plans])
             # Validate answers independently, including generic planning.
-            if label=='group':
-                def decode(s):return [list(map(int,line.split('|'))) for line in s.splitlines()]
-            else:
-                def decode(s):return int(s) if s else None
+            def decode(text):
+                if label=='count':return list(map(int,text.split('|')))
+                return [int(line.split('|',1)[0]) for line in text.splitlines()]
             value=decode(run(statement+execute))
             assert value==decode(run("SET plan_cache_mode=force_generic_plan;"+statement+execute))
         else:
@@ -136,31 +132,42 @@ def sample(work,url,conn,mode):
             conn.set_progress_handler(tick,100)
             try:assert conn.execute(text,bind).fetchmany(1002)==rows
             finally:conn.set_progress_handler(None,0)
-            value=[list(r) for r in rows] if label=='group' else rows[0][0]
+            value=list(rows[0]) if label=='count' else [r[0] for r in rows]
             item=dict(label=label,plan=plan,times=times,steps=steps)
         stages.append(item)
         return value
-    variants=['live-probe','ordered']+(['pg-cutoff','pg-group'] if postgres else ['sqlite-index'])
-    for i,name in sorted(enumerate(cases,1),reverse=reverse):
-        user=int(run(f"SELECT id FROM users WHERE username='badge-{i}'"))
-        for variant in (reversed(variants) if reverse else variants):
-            stages=[]
-            probe_key='ordered' if variant.startswith('pg-') else variant
-            group_key=variant if variant.startswith('pg-') else 'group'
-            limit=probe(probe_key,config[probe_key],[user])
-            groups=probe('group',config[group_key],[user,limit,1001]) if limit is not None else []
-            expected=([[j,8] for j in range(1,65)] if name=='scoped' else
-                      [[0,512]] if name=='dense' else [[0,1]] if name in ('one','tail','missing') else [])
-            assert groups==expected,(name,variant,limit,groups[:2])
-            result['samples'].append(dict(name=name,variant=variant,ceiling=limit,groups=groups,stages=stages))
-        print(engine,name,len(result['samples']),flush=True)
+    cases=[('empty',3,None,0),('tiny',2,None,0),('root',1,None,0),('deep',1,None,15000),
+           ('hot',1,1,0),('hot-deep',1,1,8000),('single',1,2,0),('absent',1,16000,0)]
+    modes=['baseline','ordered','cover']
+    for mode in (reversed(modes) if reverse else modes):
+        tx(['DROP INDEX discussion_comments_thread',config[engine][mode],'ANALYZE discussion_comments'])
+        size=int(run("SELECT pg_relation_size('discussion_comments_thread')" if postgres else
+                     "SELECT sum(pgsize) FROM dbstat WHERE name='discussion_comments_thread'"))
+        assert size>0
+        result['sizes'][mode]=size
+        variants=['prior','split'] if mode=='baseline' else [mode]
+        for name,disc,parent,offset in (reversed(cases) if reverse else cases):
+            ids=(range(32769,32777) if disc==2 else range(1,16385) if disc==1 and parent is None
+                 else range(16385,24577) if parent==1 else [24577] if parent==2 else [])
+            expected=[len(ids),sum(i%13!=0 for i in ids)]
+            keys=sorted(ids,key=lambda i:(32*(i//32)+((i*7)%32)//4,i))[offset:offset+32]
+            for variant in (reversed(variants) if reverse else variants):
+                stages=[]
+                kind='prior' if variant=='prior' else 'root' if parent is None else 'reply'
+                args=[disc] if kind=='root' else [disc,parent]
+                counts=probe('count',config[kind]['count'],args)
+                assert counts==expected,(name,variant,counts,expected)
+                page=probe('page',config[kind]['page'],args+[32,offset])
+                assert page==keys,(name,variant,page,keys)
+                result['samples'].append(dict(name=name,variant=variant,counts=counts,ids=page,stages=stages))
+        print(engine,mode,len(result['samples']),flush=True)
 
 
 def main():
     args=bench.parse_args()
     pg=os.environ.get("GITSERV_TEST_DATABASE_URL")
     assert bool(pg)==postgres and args.binary and not args.url
-    modes=['badge']
+    modes=['threads']
     for mode in (reversed(modes) if reverse else modes):
         print('start',mode)
         with tempfile.TemporaryDirectory() as temp, bench.disposable_database(pg) as url:
