@@ -237,6 +237,7 @@ def create(fixture, i, attempts, durations):
     assert saved["title"] == title and saved["body"] == body and saved["user"]["login"] == author.name
     assert saved["id"] == issue["id"] and saved["number"] == issue["number"]
     durations["detail"].append(clock()-before)
+    return title
 
 
 def ledger(io, work, attempts):
@@ -686,6 +687,19 @@ def main():
                 try:
                     data["browser"] = browser.version
                     pages = [login(browser, fixture, user) for user in fixture.accounts]
+                    if os.environ.get("PAGE_DIAGNOSTIC") == "1":
+                        from pages import measure
+                        stage("issue-fixture")
+                        titles = [create(fixture, i, attempts, defaultdict(list)) for i in range(8)]
+                        settle(io, run)
+                        data["issues"] = ledger(io, work, attempts)
+                        assert data["issues"] == {"ack:once": 8}
+                        measure(browser, pages, fixture, Profile(pid, io), titles, sys.modules[__name__])
+                        assert audit_tips(io, fixture, tips) == data["initial_tips"]
+                        assert ledger(io, work, attempts) == data["issues"]
+                        assert not data["browser_503"] and not data["document_failures"]
+                        stage("complete")
+                        return 0
                     for i in range(5):
                         stage("warm-" + str(i))
                         browse(pages[i%3], fixture, i)
