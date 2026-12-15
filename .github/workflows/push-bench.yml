@@ -1,7 +1,7 @@
-name: Compare packaged and dynamic WebAssembly delivery
+name: Trace trusted Issues clicks across browser hydration
 on:
   push:
-    branches: [codeyard-page-startup]
+    branches: [codeyard-page-dispatch]
 
 permissions:
   contents: read

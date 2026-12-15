@@ -18,7 +18,67 @@ def fresh_tab(browser, state, scripts, observe):
         context.close()
 
 
-def interaction(page, home, issues, title, mode, upstream):
+def observe_dispatch(page, issues, upstream):
+    """Keep only numeric input timings from the departing document."""
+    import json
+    events = []
+    prefix = "observed-issue-click:"
+
+    def capture(message):
+        if message.type == "debug" and message.text.startswith(prefix):
+            events.append(json.loads(message.text[len(prefix):]))
+
+    page.on("console", capture)
+    observe_ready(page, issues, upstream)
+    page.add_init_script("""
+        (() => {
+            if (window !== top) return;
+            let pointer = null;
+            const matches = e => e.isTrusted && e.target.closest?.('a')?.href === %s;
+            const tasks = [];
+            const collect = entries => {
+                for (const task of entries)
+                    if (tasks.length < 64) tasks.push([task.startTime, task.duration]);
+            };
+            const watcher = new PerformanceObserver(items => collect(items.getEntries()));
+            watcher.observe({type: 'longtask', buffered: true});
+            addEventListener('pointerdown', e => {
+                if (matches(e)) pointer = [e.timeStamp, performance.now()];
+            }, {capture: true, passive: true});
+            addEventListener('click', e => {
+                if (!matches(e)) return;
+                const click = performance.now();
+                collect(watcher.takeRecords());
+                const mark = performance.getEntriesByName('bench-mounted')[0];
+                const wasm = performance.getEntriesByType('resource')
+                    .filter(r => new URL(r.name).pathname.endsWith('.wasm'));
+                console.debug(%s + JSON.stringify({
+                    pointer, click, created: e.timeStamp, tasks,
+                    mounted: mark?.startTime ?? null,
+                    wasm: wasm.map(r => [r.startTime, r.responseEnd])
+                }));
+            }, {capture: true, passive: true});
+        })();
+    """ % (json.dumps(issues), json.dumps(prefix)))
+    return events
+
+
+def target_timing(page, issues, origin, native):
+    # Both documents use the same origin. Translate navigation and fetch
+    # timings to the home document's clock, after the visible-content check.
+    return page.evaluate("""([target, home, native]) => {
+        const shift = performance.timeOrigin - home;
+        const entries = performance.getEntriesByType(native ? 'navigation' : 'resource');
+        return entries.filter(r => r.name === target).map(r => ({
+            start: shift + r.startTime, request: shift + r.requestStart,
+            first: shift + r.responseStart, end: shift + r.responseEnd,
+            sample: shift + performance.now(), bytes: r.encodedBodySize
+        }));
+    }""", [issues, origin, native])
+
+
+
+def interaction(page, home, issues, title, mode, upstream, events=None):
     # Use the real anchor. In the early trial Chrome may follow it before
     # hydration. Only a verified same-document transition counts as hydrated.
     start = monotonic()
@@ -68,6 +128,9 @@ def interaction(page, home, issues, title, mode, upstream):
     else:
         assert not upstream and mode != "nojs" and mime == "application/vnd.codeyard.page+json"
         assert page.locator('#dioxus-root[data-hydrated="true"]').count() == 1
+
+    if events is not None:
+        trace = dict(events=events, targets=target_timing(page, issues, origin, native))
 
     def elapsed(a, b):
         return round((b-a)*1000, 3)
@@ -210,3 +273,17 @@ def measure(browser, signed_in, fixture, profile, titles, forge):
     if not forge.upstream:
         forge.stage('module')
         wasm_cost(profile, fixture.base, forge, reverse)
+
+    # Keep instrumented passes out of the original early and settled samples.
+    forge.stage("dispatch")
+    rows = forge.data["dispatch"] = []
+    for n in order:
+        home = forge.documents(fixture, 5*n)[1]
+        issues = forge.documents(fixture, 5*n + 4)[1]
+        modes = ("early", "settled") if (n + reverse) % 2 == 0 else ("settled", "early")
+        for mode in modes:
+            with fresh_tab(browser, states[n % 3], True, forge.observe_unavailable) as page:
+                events = observe_dispatch(page, issues, forge.upstream)
+                result = interaction(page, home, issues, titles[n], mode, forge.upstream, events)
+                rows.append(dict(slot=n, mode=mode, **result))
+                forge.checkpoint()
