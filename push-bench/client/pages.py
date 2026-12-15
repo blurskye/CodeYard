@@ -1,124 +1,118 @@
-"""Signed-in document timing and real repository-to-issues navigation, without load generators."""
-from contextlib import ExitStack, contextmanager, nullcontext
-from time import monotonic
-from urllib.parse import urljoin, urlsplit
-
+"""HTTP/1.1 loopback diagnostic. Use browser sessions, never export cookies or bodies."""
+from contextlib import ExitStack, closing
+from http.client import HTTPConnection
+from socket import MSG_PEEK
+from time import monotonic_ns
+from urllib.parse import urlsplit
+import json
 import os
+import zlib
+
+LIMIT = 4 * 1024 * 1024
+MODEL = "application/vnd.codeyard.page+json"
 
 
-@contextmanager
-def fresh_tab(browser, state, scripts, observe):
-    context = browser.new_context(service_workers="block", storage_state=state,
-                                  java_script_enabled=scripts)
-    try:
-        context.on("response", observe)
-        context.set_default_timeout(20000)
-        yield context.new_page()
-    finally:
-        context.close()
-
-
-def interaction(page, home, issues, title, mode, upstream):
-    # Use the real anchor. In the early trial Chrome may follow it before
-    # hydration. Only a verified same-document transition counts as hydrated.
-    start = monotonic()
-    response = page.goto(home, wait_until="commit" if mode == "early" else "load")
-    assert response and response.status == 200 and response.url == home
-    origin = page.evaluate("performance.timeOrigin")
-    if mode == "settled" and not upstream:
-        page.locator('#dioxus-root[data-hydrated="true"]').wait_for(state="attached")
-    path = urlsplit(issues).path
-    link = page.locator(f'a[href="{path}"]:visible, a[href="{issues}"]:visible')
-    # Adjacent label and count spans can have the combined text "Issues1".
-    # Match the visible link by its exact destination, allowing that suffix.
-    tab = link.filter(has_text="Issues").first
-    if mode == "nojs" and not tab.is_visible():
-        # Record an unavailable control only when its exact anchor exists
-        # and the menu is waiting for JavaScript. Never force a hidden click.
-        anchor = page.locator(f'a[href="{path}"], a[href="{issues}"]').filter(has_text="Issues")
-        assert anchor.count() == 1 and anchor.is_hidden()
-        menu = page.locator("overflow-menu:not([data-ready])").filter(has=anchor)
-        assert menu.count() == 1 and menu.is_hidden()
-        assert anchor.evaluate("a => getComputedStyle(a).visibility") == "hidden"
-        return dict(path="hidden-menu")
-    tab.wait_for(state="visible")
-    ready = monotonic()
-
-    def transition(reply):
-        if reply.url != issues:
-            return False
-        request = reply.request
-        return request.is_navigation_request() or request.headers.get("x-codeyard-navigation") == "navigate"
-
-    with page.expect_response(transition) as pending:
-        click = monotonic()
-        tab.click()
-    reply = pending.value
-    assert reply.status == 200
-    item = page.get_by_role("link", name=title, exact=True).first
-    item.wait_for(state="visible")
-    visible = monotonic()
-    assert page.url == issues and urljoin(issues, item.get_attribute("href")) == issues + "/1"
-    native = reply.request.is_navigation_request()
-    assert native == (page.evaluate("performance.timeOrigin") != origin)
-    mime = reply.headers["content-type"].split(";")[0]
-    if native:
-        assert mime == "text/html" and (mode != "settled" or upstream)
+def visit(conn, path, cookie, agent, slot, repo, title, mode, fresh):
+    mime = MODEL if mode == "model" else "text/html"
+    headers = {"Cookie": cookie, "User-Agent": agent, "Accept": mime,
+               "Accept-Encoding": "gzip" if mode == "gzip" else "identity"}
+    if mode == "model":
+        headers["X-Codeyard-Navigation"] = "navigate"
+    previous = conn.sock
+    assert (previous is None) == fresh
+    start = monotonic_ns()
+    conn.request("GET", path, headers=headers)
+    sent = monotonic_ns()
+    sock = conn.sock
+    assert sock is not None and (fresh or sock is previous)
+    # Timestamp the first readable byte before http.client parses any headers.
+    assert sock.recv(1, MSG_PEEK)
+    first = monotonic_ns()
+    with conn.getresponse() as response:
+        head = monotonic_ns()
+        if response.status != 200:
+            raise ValueError(f"HTTP {response.status}")
+        length = response.length
+        raw = response.read(LIMIT + 1)
+        end = monotonic_ns()
+        assert 0 < len(raw) <= LIMIT and (length is None or length == len(raw))
+        assert response.version == 11 and conn.sock is sock and not response.will_close
+        assert response.getheader("Content-Type").split(";")[0] == mime
+        encoding = response.getheader("Content-Encoding", "identity")
+    assert encoding == "identity" or (mode == "gzip" and encoding == "gzip")
+    body = raw
+    if encoding == "gzip":
+        decoder = zlib.decompressobj(31)
+        body = decoder.decompress(raw, LIMIT + 1)
+        assert decoder.eof and not decoder.unused_data and len(body) <= LIMIT
+    text = body.decode()
+    assert repo in text
+    if mode == "model":
+        result = json.loads(text)
+        assert result["location"] == path and result["page"]["model"]
+        assert result["page"]["lane"] == ("Collaboration" if title else "Repositories")
     else:
-        assert not upstream and mode != "nojs" and mime == "application/vnd.codeyard.page+json"
-        assert page.locator('#dioxus-root[data-hydrated="true"]').count() == 1
-
-    def elapsed(a, b):
-        return round((b-a)*1000, 3)
-
-    return dict(path="document" if native else "model", ready_ms=elapsed(start, ready),
-                click_ms=elapsed(click, visible), total_ms=elapsed(start, visible))
+        assert "<body" in text and "</html>" in text
+    if title is not None:
+        assert title in text
+    else:
+        assert "payload" in text and "src" in text and "docs" in text
+    verified = monotonic_ns()
+    return [slot, encoding, len(raw), len(body),
+            *[t - start for t in (sent, first, head, end, verified)]]
 
 
 def measure(browser, signed_in, fixture, profile, titles, forge):
-    states = [page.context.storage_state() for page in signed_in]
+    base = urlsplit(fixture.base)
+    assert base.scheme == "http" and base.hostname == "127.0.0.1" and base.port
+    cookies = []
+    agent = signed_in[0].evaluate("navigator.userAgent")
     for page in signed_in:
+        jar = page.context.cookies([fixture.base + "/"])
+        assert jar and all(c["path"] == "/" and not c["secure"] for c in jar)
+        cookies.append("; ".join(c["name"] + "=" + c["value"] for c in jar))
         page.context.close()
+    assert len(set(cookies)) == 3 and len(set(titles)) == 8
     order = list(range(8))
-    if os.environ["DB_ORDER"] == "reverse":
+    reverse = os.environ["DB_ORDER"] == "reverse"
+    if reverse:
         order.reverse()
-    # Cold means an empty browser cache, not a fresh server or database.
-    for cold in (True, False):
-        for scripts in (True, False):
-            phase = ("cold" if cold else "warm") + ("-chrome" if scripts else "-nojs")
-            with ExitStack() as stack:
-                def tab(n):
-                    return fresh_tab(browser, states[n % 3], scripts, forge.observe_unavailable)
 
-                if not cold:
-                    tabs = [stack.enter_context(tab(n)) for n in range(3)]
-                    for n, page in enumerate(tabs):
-                        forge.stage("warmup")
-                        forge.browse(page, fixture, 5*n)
-                for route in (0, 4):
-                    name = phase + "-" + forge.documents(fixture, route)[0]
-                    forge.stage(name)
-                    profile.start(name)
-                    visits = profile.row["pages"] = []
-                    for _ in range(1 if cold else 4):
-                        for n in order:
-                            with tab(n) if cold else nullcontext(tabs[n % 3]) as page:
-                                visits.append(forge.browse(page, fixture, 5*n + route))
-                                if route == 4:
-                                    page.get_by_role("link", name=titles[n], exact=True).first.wait_for(state="visible")
-                    profile.end()
-                    forge.checkpoint()
+    def client():
+        return HTTPConnection(base.hostname, base.port, timeout=20)
 
-    for mode in ("nojs", "early", "settled"):
-        forge.stage("click-" + mode)
-        profile.start(forge.data["stage"])
-        clicks = profile.row["clicks"] = []
-        for n in order:
-            with fresh_tab(browser, states[n % 3], mode != "nojs", forge.observe_unavailable) as page:
-                home = forge.documents(fixture, 5*n)[1]
-                issues = forge.documents(fixture, 5*n + 4)[1]
-                result = interaction(page, home, issues, titles[n], mode, forge.upstream)
-                clicks.append(dict(slot=n, **result))
+    def sample(conn, n, route, mode, fresh):
+        _, url, repo = forge.documents(fixture, 5*n + route)
+        path = urlsplit(url).path
+        return visit(conn, path, cookies[n % 3], agent, n, repo,
+                     titles[n] if route == 4 else None, mode, fresh)
+
+    # First pass: fresh TCP, warmed fixture (login, issue writes and Git setup).
+    # Subsequent passes distinguish repeat connections from a reused socket.
+    blocks = [("new", "identity"), ("reuse", "identity"), ("reuse", "gzip")]
+    if reverse:
+        blocks.reverse()
+    if not forge.upstream:
+        blocks.append(("reuse", "model"))
+    for phase, mode in [("first", "identity"), *blocks]:
+        with ExitStack() as stack:
+            clients = [stack.enter_context(closing(client())) for _ in range(3)]
+            for route in (0, 4):
+                name = f"{phase}-{mode}-" + forge.documents(fixture, route)[0]
+                forge.stage(name)
+                if phase == "reuse":
+                    for n, conn in enumerate(clients):
+                        if conn.sock is None:
+                            sample(conn, n, route, mode, True)
+                profile.start(name)
+                rows = profile.row["pages"] = []
+                for _ in range(1 if phase == "first" else 8):
+                    for n in order:
+                        if phase != "reuse":
+                            with closing(client()) as conn:
+                                rows.append(sample(conn, n, route, mode, True))
+                        else:
+                            conn = clients[n % 3]
+                            rows.append(sample(conn, n, route, mode, False))
+                profile.end()
                 forge.checkpoint()
-        profile.end()
-        forge.checkpoint()
