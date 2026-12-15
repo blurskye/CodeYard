@@ -32,6 +32,15 @@ def interaction(page, home, issues, title, mode, upstream):
     # Adjacent label and count spans can have the combined text "Issues1".
     # Match the visible link by its exact destination, allowing that suffix.
     tab = link.filter(has_text="Issues").first
+    if mode == "nojs" and not tab.is_visible():
+        # Record an unavailable control only when its exact anchor exists
+        # and the menu is waiting for JavaScript. Never force a hidden click.
+        anchor = page.locator(f'a[href="{path}"], a[href="{issues}"]').filter(has_text="Issues")
+        assert anchor.count() == 1 and anchor.is_hidden()
+        menu = page.locator("overflow-menu:not([data-ready])").filter(has=anchor)
+        assert menu.count() == 1 and menu.is_hidden()
+        assert anchor.evaluate("a => getComputedStyle(a).visibility") == "hidden"
+        return dict(path="hidden-menu")
     tab.wait_for(state="visible")
     ready = monotonic()
 
