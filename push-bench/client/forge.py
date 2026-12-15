@@ -79,8 +79,26 @@ def documents(fixture, i):
     return ("repo", "tree", "file", "commits", "issues")[i % 5], fixture.base + "/" + repo + path, repo.split("/")[1]
 
 
+def observe_unavailable(response):
+    # A hydrated page can issue GETs while another document loads. The
+    # server's "navigation" tag alone does not identify the document.
+    if response.status != 503:
+        return
+    request = response.request
+    if request.is_navigation_request():
+        kind = "navigation"
+    elif request.resource_type in ("fetch", "xhr"):
+        kind = request.resource_type
+    else:
+        kind = "other"
+    path = response.url.partition("?")[0]
+    route = "history" if path.endswith("/commits") else "other"
+    data["browser_503"][kind + ":" + route] += 1
+
+
 def login(browser, fixture, user):
     context = browser.new_context(service_workers="block")
+    context.on("response", observe_unavailable)
     page = context.new_page()
     page.set_default_timeout(20000)
     if upstream:
@@ -371,6 +389,7 @@ def admission_events(log, start, stop):
                 f.seek(length - len(messages), 1)
                 messages = messages[:length]
             events.update(bench.refusal_counts(messages))
+            events["replay_failures"] += messages.count(b"post-receive replay failed")
             events["repo_limit"] += messages.count(b"post_receive_repo_limit")
             events["global_limit"] += messages.count(b"post_receive_global_limit")
             events["admission_waits"] += messages.count(b"receive admission wait")
@@ -399,6 +418,7 @@ def window(profile, fixture, pages, io, run, folder, tips, attempts, name, count
     diagnostic = not upstream and not io.url
     if diagnostic:
         row["capacity"] = []
+    if not upstream:
         row["failed_at"] = [None] * count
         log_start = io.server_log.stat().st_size
 
@@ -434,7 +454,7 @@ def window(profile, fixture, pages, io, run, folder, tips, attempts, name, count
             status = bench.git("-C", path, "push", "--porcelain", remote, f"HEAD:{ref}", env=env, timeout=60)
             after = clock()
             if status != "ok":
-                if diagnostic:
+                if not upstream:
                     row["failed_at"][index] = round(after - begin, 5)
                 errors.append(["push", index, serial, status, round((after-before)*1000, 2)])
                 break
@@ -485,8 +505,9 @@ def window(profile, fixture, pages, io, run, folder, tips, attempts, name, count
     row["drain"] = settle(io, run)
     row["wall"] = clock()-begin
     profile.end()
-    if diagnostic:
+    if not upstream:
         row["admission_events"] = admission_events(io.server_log, log_start, io.server_log.stat().st_size)
+    if diagnostic:
         # Reconcile the drained counters too, outside the timed interval.
         io.pending(sqlite_snapshot=sample_capacity)
         row["after_drain"] = row["capacity"].pop()
@@ -616,6 +637,7 @@ def routes(profile, fixture, pages, phase):
 
 
 def main():
+    data["browser_503"] = Counter()
     data["document_failures"] = []
     data["classified"] = []
     data["overlap"] = []
@@ -671,6 +693,7 @@ def main():
                         context = browser.new_context(service_workers="block", java_script_enabled=False,
                                                       storage_state=signed_in.context.storage_state())
                         context.set_default_timeout(20000)
+                        context.on("response", observe_unavailable)
                         raw.append(context.new_page())
                     for i in range(5):
                         stage("raw-warm-" + str(i))

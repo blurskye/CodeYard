@@ -260,7 +260,7 @@ def serving(args, work, url, output):
             env[key] = str(value)
     if not url and os.environ.get("BUILD") == "writer-diagnostics":
         env["RUST_LOG"] += ",sqlite_writer_wait=debug"
-    if not url and os.environ.get("SUITE") == "profile":
+    if os.environ.get("SUITE") == "profile":
         env["RUST_LOG"] += ",receive_perf=debug"
     if args.count_db_io and not url:
         counter = work / "db-io.bin"
@@ -701,6 +701,21 @@ def writer_events(messages, cuts):
     return {k: {event: summarize(ns) for event, ns in data.items()} for k, data in groups.items()}
 
 
+REPLAY_STAGES = frozenset("Drain Storage Receipts Slots Objects Commit Scan Accepted Webhooks Activity Registry PullRefresh Dispatch Languages CacheWrite Profiles Creation Other".split())
+REPLAY_HEADS = frozenset("none head_lease settings_marker ref_publication_marker head_fences_query settings_pending ref_publication_pending head_reservation_timeout head_reservation_query head_reserved".split())
+REPLAY_CAUSES = frozenset("deadlock serialization lock cancel database pool sql store other".split())
+
+def replay_label(tail):
+    match = re.fullmatch(
+        rb'\s+stage=("?)([A-Za-z]{1,32})\1\s+head=("?)([a-z_]{1,48})\3\s+cause=("?)([a-z_]{1,24})\5\s*',
+        tail)
+    if match:
+        stage, head, cause = (match[k].decode("ascii") for k in (2, 4, 6))
+        if stage in REPLAY_STAGES and head in REPLAY_HEADS and cause in REPLAY_CAUSES:
+            return f"replay:{stage}:{head}:{cause}"
+    return "warn_unclassified"
+
+
 def refusal_counts(messages):
     # A closed vocabulary only. No log lines, exception text, paths or identifiers.
     counts = Counter()
@@ -731,6 +746,12 @@ def refusal_counts(messages):
     for line in messages.splitlines():
         event = next((k for k, marker in events.items() if marker in line), None)
         if event is None:
+            continue
+        if event == "replay":
+            clean = re.sub(rb"\x1b\[[0-9;]*m", b"", line)
+            match = re.search(rb"\bWARN\s+codeyard_git_storage::repositories::post_receive::worker: post-receive replay failed\b", clean)
+            label = replay_label(clean[match.end():]) if match else "warn_unclassified"
+            counts[label] += 1
             continue
         if event == "discussion":
             labels = ("commit_uncertain", "write_deadline", "elapsed", "pool_timeout",
