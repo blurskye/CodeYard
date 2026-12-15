@@ -50,3 +50,23 @@ are sums, not a critical path. Report the busiest statement families by ID
 and fixed markers. No query text, parameters or private content is exported.
 Use the [uninterrupted control](https://github.com/blurskye/CodeYard/actions/runs/49610751716)
 for the end-to-end comparison and drain check.
+
+## PostgreSQL connection lifetimes
+
+Repeat the step diagnostic on PostgreSQL in both orders. Keep the two original
+servers, fixtures, pool settings, browser scripts and requests. Use the existing
+monitor statements to record a client census before and after each interval,
+including the gaps between clicks. Count connections by PID and backend start
+time. Also retain database-wide session starts and abnormal exits and full
+counts for selected statement families, even outside the top 48. The observer
+connects to a different database. No SQL, credential, client address, username
+or application payload is included in the census.
+
+Test the fixed-session explanation: if the personal repository page uses one
+retained statement per connection and switches to generic plans after five
+custom calls, how much of the observed planning could cold sessions explain?
+Compare consecutive snapshots, losses per event and timing between contractions.
+Keep the direct lookup and transaction deadline setter as controls. Statistics
+can lag and sessions may come and go between samples. This cannot distinguish
+reaping from other causes of disconnection or prove an individual statement
+was evicted. These instrumented intervals do not grade end-to-end speed.

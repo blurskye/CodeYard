@@ -578,10 +578,35 @@ class Profile:
         data["hz"] = os.sysconf("SC_CLK_TCK")
         data["profiles"] = []
 
+    def clients_sql(self):
+        # Both censuses run in the existing observer connections, never in
+        # the application database. Pair PID with birth time across samples.
+        return f"""(SELECT json_build_object(
+            'at', (extract(epoch FROM clock_timestamp()) * 1000000)::bigint,
+            'since', (extract(epoch FROM pg_postmaster_start_time()) * 1000000)::bigint,
+            'reset', (extract(epoch FROM d.stats_reset) * 1000000)::bigint,
+            'sessions', d.sessions,
+            'abandoned', d.sessions_abandoned,
+            'fatal', d.sessions_fatal,
+            'killed', d.sessions_killed,
+            'clients', (SELECT coalesce(json_agg(json_build_array(pid, born) ORDER BY pid), '[]')
+                FROM (SELECT pid, (extract(epoch FROM backend_start) * 1000000)::bigint AS born
+                      FROM pg_catalog.pg_stat_activity
+                      WHERE datid=d.datid AND backend_type='client backend'
+                      LIMIT 129) AS visible))
+            FROM pg_catalog.pg_stat_database d WHERE d.datid={self.db}::oid)"""
+
     def start(self, name):
         if self.monitor:
-            bench.plan_query(self.monitor, f"SELECT public.pg_stat_statements_reset(0::oid,{self.db}::oid,0::bigint)")
+            raw = bench.plan_query(self.monitor, f"""
+                SELECT json_build_array(
+                    public.pg_stat_statements_reset(0::oid,{self.db}::oid,0::bigint),
+                    {self.clients_sql()})
+            """)
+            _, clients = json.loads(raw)
         self.row = dict(name=name, before=bench.observe(self.pid, self.postmaster))
+        if self.monitor:
+            self.row["clients"] = clients
         data["profiles"].append(self.row)
 
     def end(self):
@@ -613,7 +638,7 @@ class Profile:
             "viewer": "viewer as materialized", "source_item": "source as (",
             "native": "as native_session", "candidate": "candidate as materialized",
             "features": "repository_features", "acl": "effective_repo_access",
-            "author": "author_id", "relationship": "issue_relationship", "attributes": "issue_field",
+            "author": "author_id", "relationship": "issue_relations", "attributes": "issue_field",
             "discussion": "issue_comment", "branch": "issue_branch", "suggestions": "issue_suggestion",
             "labels": "issue_labels", "assignees": "issue_assignees", "pins": "pinned_",
             "issue_ref": "issue_id", "releases": "releases", "forks": "fork_networks",
@@ -643,6 +668,12 @@ class Profile:
           SELECT json_build_object(
              'total',(SELECT json_build_array({totals}) FROM s),
              'entries',(SELECT count(*) FROM s),
+             'clients',{self.clients_sql()},
+             'watched',(SELECT coalesce(json_agg(json_build_array(
+                         queryid::text,{cols}) ORDER BY queryid), '[]') FROM s
+                         WHERE queryid IN (8338991011654271104, -5072516129969800307,
+                                 5870531087168752990, 1071374511789141514, -6707215882621670565,
+                                 1418613052051250580, -683554318071630881, -7470336500347789792)),
              'lost',(SELECT dealloc FROM public.pg_stat_statements_info),
              'top',(SELECT json_agg(json_build_array(queryid::text,length(q),
                         array_remove(ARRAY[{mask}],NULL),{cols})

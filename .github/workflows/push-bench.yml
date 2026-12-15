@@ -1,7 +1,7 @@
-name: Trace signed-in home, list, issue detail and API steps
+name: Track PostgreSQL connection turnover during signed-in navigation
 on:
   push:
-    branches: [codeyard-workday-steps]
+    branches: [codeyard-workday-sessions]
 
 permissions:
   contents: read
@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         order: [forward, reverse]
-        engine: [sqlite, postgres]
+        engine: [postgres]
         first: [http]
     env:
       PG_MAJOR: "19"
