@@ -1,7 +1,7 @@
-name: Check private project workflows against Gitea
+name: Compare private project workflows with a precompressed browser module
 on:
   push:
-    branches: [codeyard-page-workday]
+    branches: [codeyard-workday-module]
 
 permissions:
   contents: read
@@ -81,8 +81,8 @@ jobs:
         run: |
           set -euo pipefail
           case "$DB_ORDER" in
-            forward) builds=(codeyard gitea) ;;
-            reverse) builds=(gitea codeyard) ;;
+            forward) builds=(codeyard gitea probe) ;;
+            reverse) builds=(probe gitea codeyard) ;;
             *) exit 2 ;;
           esac
           status=0
