@@ -643,8 +643,12 @@ def seed_project(path):
         for i in range(128):
             (path / folder / f"part{i}.txt").write_text("".join(
                 hashlib.sha256(f"{folder}/{i}/{n}".encode()).hexdigest() + "\n" for n in range(64)))
+    seed_workflow(path)
+
+
+def seed_workflow(path):
     workflows = path / ".github/workflows"
-    workflows.mkdir(parents=True)
+    workflows.mkdir(parents=True, exist_ok=True)
     (workflows / "ci.yml").write_text("""name: Build
 on:
   push:
@@ -747,6 +751,16 @@ def refusal_counts(messages):
                "ref_publication_pending", "head_reservation_timeout", "head_reservation_query",
                "head_reserved")
     for line in messages.splitlines():
+        if b"receive admission wait" in line:
+            clean = re.sub(rb"\x1b\[[0-9;]*m", b"", line)
+            match = re.search(
+                rb"\bDEBUG\s+(?:[a-z_]+:\s+){0,4}receive_perf: receive admission wait"
+                rb"\s+us=(\d{1,12})\s+total_us=\d{1,20}\s+total=\d{1,20}\s*$", clean)
+            if match:
+                counts["wait_samples"] += 1
+                counts["wait_us"] += int(match[1])
+            else:
+                counts["wait_unclassified"] += 1
         event = next((k for k, marker in events.items() if marker in line), None)
         if event is None:
             continue

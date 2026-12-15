@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import traceback
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench
@@ -28,7 +29,7 @@ ci = build == "workflows"
 wire = os.environ["FIRST"]
 smoke = os.environ["SUITE"] == "smoke"
 out = Path(os.environ["out"])
-assert __debug__ and sys.flags.isolated and build in ("gitea", "codeyard", "wait", "workflows")
+assert __debug__ and sys.flags.isolated and build in ("gitea", "codeyard", "probe", "workflows")
 assert wire in ("http", "ssh")
 data = dict(build=build, wire=wire, database=os.environ["ENGINE"], smoke=smoke,
             sha=os.environ["GITHUB_SHA"], run=os.environ["GITHUB_RUN_ID"], rows=[])
@@ -51,8 +52,8 @@ def server(work, url, args):
         with gitea.serve(work, url, stage) as service:
             yield service
     else:
-        # Both Codeyard arms use the same binary and a fresh data directory.
-        data["read_wait_ms"] = {"codeyard": 0, "wait": 500}[build]
+        # Both Codeyard binaries use a fresh data directory and no publication wait.
+        data["read_wait_ms"] = 0
         with bench.serving(args, work, url, work, read_wait_ms=data["read_wait_ms"]) as (base, ssh, pid):
             yield base, ssh, pid, bench.local_account, None
 
@@ -73,8 +74,16 @@ def settle(io, run):
     raise bench.BenchError("Codeyard queue did not drain")
 
 
-def documents(fixture, i):
-    repo = fixture.repos[(i // 5) % 8]
+def visit_order(scenario, order):
+    # Exchange the two writers with repositories owned and visited by the
+    # same accounts. Keep the middle four groups and all five URLs per group.
+    if scenario == "mixed2" and order == "reverse":
+        return [6, 7, 2, 3, 4, 5, 0, 1]
+    return list(range(8))
+
+
+def documents(fixture, i, slots=range(8)):
+    repo = fixture.repos[slots[(i // 5) % 8]]
     path = (("", "/src/branch/main/src", "/src/branch/main/src/part0.txt",
              "/commits/branch/main", "/issues") if upstream else
             ("", "/tree/main/src", "/blob/main/src/part0.txt", "/commits", "/issues"))[i % 5]
@@ -93,8 +102,10 @@ def observe_unavailable(response):
         kind = request.resource_type
     else:
         kind = "other"
-    path = response.url.partition("?")[0]
-    route = "history" if path.endswith("/commits") else "other"
+    target = urlsplit(response.url)
+    route = "history" if target.path.endswith("/commits") else "other"
+    if not upstream and re.fullmatch(r"/[^/]+/[^/]+/tree/.+", target.path) and "history=1" in target.query.split("&"):
+        route = "tree_history"
     data["browser_503"][kind + ":" + route] += 1
 
 
@@ -164,12 +175,18 @@ def refusals(log, start, stop, target):
     return dict(hits), dict(outcomes)
 
 
-def browse(page, fixture, i):
-    label, url, repo = documents(fixture, i)
+def browse(page, fixture, i, window=None):
+    slots = window[1]["visit_order"] if window is not None else range(8)
+    label, url, repo = documents(fixture, i, slots)
     log = fixture.work/"server.log"
     before = log.stat().st_size if not upstream else None
     start = clock()
-    response = page.goto(url, wait_until="load")
+    try:
+        response = page.goto(url, wait_until="load")
+    finally:
+        if window is not None:
+            begin, row = window
+            row["navigation_s"].append([round(start-begin, 6), round(clock()-begin, 6)])
     if not upstream:
         stop = log.stat().st_size
         elapsed = round((clock()-start)*1000,2)
@@ -294,6 +311,59 @@ def admissions(io, cursor):
     raise bench.BenchError("workflow evidence exceeded limit")
 
 
+def workflow_control(fixture, io, anchor, folder):
+    """Untimed, after all profiles. Inspect admission, not runner execution."""
+    client, error = fixture.client(folder, 0, "push", wire)
+    if error:
+        raise bench.BenchError(error)
+    path, remote, ref, env = client
+    assert oid(path) == anchor and not (path / ".github").exists()
+    assert bench.run_rows(io) == 0, "workflow-free timing admitted a run"
+    commits = []
+    states = []
+
+    def publish(serial):
+        bench.edit_project(path, "workflow-control", 0, serial)
+        bench.require(bench.git("-C", path, "add", "-A"), "stage workflow control")
+        bench.require(bench.git("-C", path, "commit", "-qm", f"workflow control {serial}"), "commit")
+        bench.require(bench.git("-C", path, "push", "--porcelain", remote, f"HEAD:{ref}", env=env, timeout=60),
+                      "workflow control push")
+        commits.append(oid(path))
+
+    def inspect(expected_paths):
+        settle(io, None)
+        rows = bench.fixture_rows(io, """SELECT t.sha,t.push_sequence,h.applied_sequence,
+                       (SELECT count(*) FROM actions_workflows w WHERE w.repo_id=t.repo_id AND w.registry_present)
+                FROM repository_default_tips t JOIN repositories r ON t.repo_id=r.id
+                JOIN actions_workflow_registry_heads h ON t.repo_id=h.repo_id
+                WHERE r.name LIKE 'bench-%-push-0' AND t.branch='main' LIMIT 2""")
+        (sha, sequence, applied, count), = rows
+        assert sha == commits[-1] and int(applied) == int(sequence) and int(count) == expected_paths
+        states.append([sha, int(sequence), int(applied), int(count)])
+
+    # A source change with a workflow, followed immediately by its removal.
+    # Replay may run before or after removal. The first commit must still run.
+    bench.seed_workflow(path)
+    publish(0)
+    (path / ".github/workflows/ci.yml").unlink()
+    publish(4)
+    inspect(0)
+    bench.seed_workflow(path)
+    publish(5)  # docs only: re-register without triggering
+    inspect(1)
+    publish(8)
+    inspect(1)
+    receipts = [(sha, True, i in (0, 3)) for i, sha in enumerate(commits)]
+    tip = verify(client, anchor, receipts, folder)
+    runs = admissions(io, 0)
+    name = fixture.repos[0].split("/")[1]
+    assert list(map(tuple, runs)) == [
+        (name, fixture.accounts[0].name, sha, "push", ".github/workflows/ci.yml", "queued")
+        for sha, _, trigger in receipts if trigger
+    ]
+    return dict(anchor=anchor, commits=commits, tip=tip, registry=states, runs=runs)
+
+
 def checkpoint():
     tmp = out/"partial"
     tmp.write_text(json.dumps(data)+"\n")
@@ -410,7 +480,8 @@ def window(profile, fixture, pages, io, run, folder, tips, attempts, name, count
         assert oid(client[0]) == tips[idx]
         clients.append(client)
     cursor = bench.run_rows(io) if ci else None
-    row = dict(scenario=name, clients=count, seconds=seconds, pages=[], faults=[], queue=[], histories=[])
+    row = dict(scenario=name, clients=count, seconds=seconds, pages=[], faults=[], queue=[], histories=[],
+               visit_order=visit_order(name, os.environ["DB_ORDER"]), navigation_s=[])
     data["rows"].append(row)
     begin = end = 0
     durations = defaultdict(list)
@@ -493,9 +564,9 @@ def window(profile, fixture, pages, io, run, folder, tips, attempts, name, count
             if web and clock() >= begin + index*1.5:
                 try:
                     user = (index//5) % len(pages)
-                    row["pages"].append(browse(pages[user], fixture, index))
+                    row["pages"].append(browse(pages[user], fixture, index, (begin, row)))
                 except Exception as exc:
-                    errors.append(["browser", index, documents(fixture, index)[0], *problem(exc)])
+                    errors.append(["browser", index, documents(fixture, index, row["visit_order"])[0], *problem(exc)])
                 index += 1
             else:
                 time.sleep(max(0, min(end, sample, begin+index*1.5 if web else end)-clock()))
@@ -608,15 +679,28 @@ class Profile:
         totals = ",".join("sum("+key+")" for key in fields)
         raw = bench.plan_query(self.monitor, f"""
           WITH s AS MATERIALIZED (
-             SELECT queryid,lower(query) AS q,{cols}
+             SELECT queryid,lower(query) AS q,rows AS affected,{cols}
              FROM public.pg_stat_statements
              WHERE dbid={self.db}::oid AND toplevel AND (calls>0 OR plans>0)
+          ), families AS (
+             SELECT *, CASE
+               WHEN starts_with(q,'insert into search_blobs(blob_id,content,folded) values ')
+                 AND right(q,length(' on conflict(blob_id) do nothing'))=' on conflict(blob_id) do nothing' THEN 'search_blobs'
+               WHEN q='select id from repositories where id=$1 for share skip locked' THEN 'fanout_claim'
+               WHEN q='select id from repositories where id=$1 for no key update skip locked' THEN 'tip_wake'
+             END AS family
+             FROM s
+          ), work AS (
+             SELECT family, json_build_array(count(*),sum(calls),sum(affected),sum(wal_bytes),
+                       sum(total_plan_time),sum(total_exec_time)) AS counters
+             FROM families WHERE family IS NOT NULL GROUP BY family
           ), ranked AS (
              SELECT * FROM s ORDER BY total_plan_time+total_exec_time DESC,queryid LIMIT 48
           )
           SELECT json_build_object(
              'total',(SELECT json_build_array({totals}) FROM s),
              'entries',(SELECT count(*) FROM s),
+             'work',(SELECT coalesce(json_object_agg(family,counters),'{{}}'::json) FROM work),
              'lost',(SELECT dealloc FROM public.pg_stat_statements_info),
              'top',(SELECT json_agg(json_build_array(queryid::text,length(q),
                         array_remove(ARRAY[{mask}],NULL),{cols})
@@ -733,6 +817,10 @@ def main():
                         data["total_outcomes"] = dict(outcomes)
                 finally:
                     browser.close()
+            if not upstream:
+                stage("workflow-control")
+                with tempfile.TemporaryDirectory(dir=work) as folder:
+                    data["workflow_control"] = workflow_control(fixture, io, tips[0], Path(folder))
     stage("complete")
     return int(any(r["faults"] for r in data["rows"]))
 
