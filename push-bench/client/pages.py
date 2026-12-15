@@ -4,7 +4,6 @@ from time import monotonic
 from urllib.parse import urljoin, urlsplit
 
 import os
-import re
 
 
 @contextmanager
@@ -30,7 +29,9 @@ def interaction(page, home, issues, title, mode, upstream):
         page.locator('#dioxus-root[data-hydrated="true"]').wait_for(state="attached")
     path = urlsplit(issues).path
     link = page.locator(f'a[href="{path}"]:visible, a[href="{issues}"]:visible')
-    tab = link.filter(has_text=re.compile(r"\bIssues\b")).first
+    # Adjacent label and count spans can have the combined text "Issues1".
+    # Match the visible link by its exact destination, allowing that suffix.
+    tab = link.filter(has_text="Issues").first
     tab.wait_for(state="visible")
     ready = monotonic()
 
