@@ -1,4 +1,4 @@
-"""Disposable full-schema Codeyard unread badge SQL ceiling diagnostic."""
+"""Disposable full-schema Codeyard ordered unread probe and planning diagnostic."""
 from contextlib import closing
 from pathlib import Path
 import subprocess as sp
@@ -113,8 +113,6 @@ def sample(work,url,conn,mode):
             # Validate answers independently, including generic planning.
             if label=='group':
                 def decode(s):return [list(map(int,line.split('|'))) for line in s.splitlines()]
-            elif label=='probe':
-                def decode(s):return {'t':1,'f':0}[s]
             else:
                 def decode(s):return int(s) if s else None
             value=decode(run(statement+execute))
@@ -142,17 +140,15 @@ def sample(work,url,conn,mode):
             item=dict(label=label,plan=plan,times=times,steps=steps)
         stages.append(item)
         return value
-    variants=['prior','ceiling','live-probe']
+    variants=['live-probe','ordered']+(['pg-cutoff','pg-group'] if postgres else ['sqlite-index'])
     for i,name in sorted(enumerate(cases,1),reverse=reverse):
         user=int(run(f"SELECT id FROM users WHERE username='badge-{i}'"))
         for variant in (reversed(variants) if reverse else variants):
             stages=[]
-            if variant=='prior':
-                candidate=probe('probe',config['probe'],[user])
-                limit=probe('visible',config['visible'],[user]) if candidate else None
-            else:
-                limit=probe(variant,config[variant],[user])
-            groups=probe('group',config['group'],[user,limit,1001]) if limit is not None else []
+            probe_key='ordered' if variant.startswith('pg-') else variant
+            group_key=variant if variant.startswith('pg-') else 'group'
+            limit=probe(probe_key,config[probe_key],[user])
+            groups=probe('group',config[group_key],[user,limit,1001]) if limit is not None else []
             expected=([[j,8] for j in range(1,65)] if name=='scoped' else
                       [[0,512]] if name=='dense' else [[0,1]] if name in ('one','tail','missing') else [])
             assert groups==expected,(name,variant,limit,groups[:2])

@@ -1,7 +1,9 @@
 {
-  "ceiling": "SELECT CASE WHEN EXISTS( SELECT 1 FROM notifications WHERE user_id=$1 AND read_at IS NULL AND done_at IS NULL ) THEN (SELECT MAX(id) FROM notifications WHERE user_id=$1) END",
   "group": "SELECT scope_repository_id,COUNT(*) FROM notification_inbox_rows WHERE user_id=$1 AND id<=$2 AND read_at IS NULL AND done_at IS NULL GROUP BY scope_repository_id ORDER BY scope_repository_id LIMIT $3",
   "live-probe": "SELECT CASE WHEN EXISTS( SELECT 1 FROM notifications WHERE user_id=$1 AND read_at IS NULL AND done_at IS NULL AND withdrawn_at IS NULL ) THEN (SELECT MAX(id) FROM notifications WHERE user_id=$1) END",
+  "ordered": "SELECT CASE WHEN ( SELECT id FROM notifications WHERE user_id=$1 AND read_at IS NULL AND done_at IS NULL AND withdrawn_at IS NULL ORDER BY scope_repository_id,id LIMIT 1 ) IS NOT NULL THEN (SELECT MAX(id) FROM notifications WHERE user_id=$1) END",
+  "pg-cutoff": "SELECT scope_repository_id,COUNT(*) FROM notification_inbox_rows WHERE user_id=$1 AND id<=(SELECT $2) AND read_at IS NULL AND done_at IS NULL GROUP BY scope_repository_id ORDER BY scope_repository_id LIMIT $3",
+  "pg-group": "WITH badge AS MATERIALIZED (SELECT $1 AS recipient,$2 AS ceiling) SELECT scope_repository_id,COUNT(*) FROM notification_inbox_rows CROSS JOIN badge b WHERE user_id=b.recipient AND id<=b.ceiling AND read_at IS NULL AND done_at IS NULL GROUP BY scope_repository_id ORDER BY scope_repository_id LIMIT $3",
   "postgres": [
     "CREATE INDEX social_pairs_block_lo ON social_pairs(lo_id,hi_id) WHERE block_lo_hi OR block_hi_lo",
     "CREATE INDEX social_pairs_block_hi ON social_pairs(hi_id,lo_id) WHERE block_lo_hi OR block_hi_lo",
@@ -9,12 +11,11 @@
     "CREATE INDEX social_pair_projections_block_hi ON social_pair_projections(hi_id,lo_id) WHERE block_lo_hi OR block_hi_lo",
     "CREATE OR REPLACE VIEW block_edge_denials AS\nSELECT CAST('user' AS TEXT) AS owner_kind,lo_id AS owner_id,hi_id AS user_id,\n       CAST(9223372036854775807 AS BIGINT) AS invalid_through,TRUE AS active\nFROM social_pair_visible WHERE block_lo_hi OR block_hi_lo\nUNION ALL SELECT CAST('user' AS TEXT),hi_id,lo_id,CAST(9223372036854775807 AS BIGINT),TRUE\nFROM social_pair_visible WHERE block_lo_hi OR block_hi_lo\nUNION ALL SELECT CAST('org' AS TEXT),org_id,user_id,CAST(9223372036854775807 AS BIGINT),TRUE\nFROM organization_blocks\nUNION ALL SELECT owner_kind,owner_id,user_id,cutoff,FALSE FROM block_cutoffs"
   ],
-  "probe": "SELECT EXISTS(SELECT 1 FROM notifications WHERE user_id=$1 AND read_at IS NULL AND done_at IS NULL)",
   "sqlite": [
     "CREATE INDEX social_pairs_block_lo ON social_pairs(lo_id,hi_id) WHERE block_lo_hi OR block_hi_lo",
     "CREATE INDEX social_pairs_block_hi ON social_pairs(hi_id,lo_id) WHERE block_lo_hi OR block_hi_lo",
     "DROP VIEW block_edge_denials",
     "CREATE VIEW block_edge_denials AS\nSELECT CAST('user' AS TEXT) AS owner_kind,lo_id AS owner_id,hi_id AS user_id,\n       CAST(9223372036854775807 AS BIGINT) AS invalid_through,TRUE AS active\nFROM social_pairs WHERE block_lo_hi OR block_hi_lo\nUNION ALL SELECT CAST('user' AS TEXT),hi_id,lo_id,CAST(9223372036854775807 AS BIGINT),TRUE\nFROM social_pairs WHERE block_lo_hi OR block_hi_lo\nUNION ALL SELECT CAST('org' AS TEXT),org_id,user_id,CAST(9223372036854775807 AS BIGINT),TRUE\nFROM organization_blocks\nUNION ALL SELECT owner_kind,owner_id,user_id,cutoff,FALSE FROM block_cutoffs"
   ],
-  "visible": "SELECT COALESCE(MAX(id),0) FROM notification_inbox_rows WHERE user_id=$1"
+  "sqlite-index": "SELECT CASE WHEN ( SELECT id FROM notifications INDEXED BY idx_notifications_unread_scope WHERE user_id=$1 AND read_at IS NULL AND done_at IS NULL AND withdrawn_at IS NULL ORDER BY scope_repository_id,id LIMIT 1 ) IS NOT NULL THEN (SELECT MAX(id) FROM notifications WHERE user_id=$1) END"
 }
