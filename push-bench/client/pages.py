@@ -18,7 +18,7 @@ def fresh_tab(browser, state, scripts, observe):
         context.close()
 
 
-def interaction(page, home, issues, title, mode, upstream):
+def interaction(page, home, issues, title, mode, upstream, number=1):
     # Use the real anchor. In the early trial Chrome may follow it before
     # hydration. Only a verified same-document transition counts as hydrated.
     start = monotonic()
@@ -58,7 +58,7 @@ def interaction(page, home, issues, title, mode, upstream):
     item = page.get_by_role("link", name=title, exact=True).first
     item.wait_for(state="visible")
     visible = monotonic()
-    assert page.url == issues and urljoin(issues, item.get_attribute("href")) == issues + "/1"
+    assert page.url == issues and urljoin(issues, item.get_attribute("href")) == issues + f"/{number}"
     native = reply.request.is_navigation_request()
     assert native == (page.evaluate("performance.timeOrigin") != origin)
     mime = reply.headers["content-type"].split(";")[0]

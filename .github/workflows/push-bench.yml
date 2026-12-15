@@ -1,7 +1,7 @@
-name: Measure signed-in repository loads and issue navigation against Gitea
+name: Check private project workflows against Gitea
 on:
   push:
-    branches: [codeyard-page-load]
+    branches: [codeyard-page-workday]
 
 permissions:
   contents: read
@@ -22,7 +22,7 @@ jobs:
       LAYOUT: isolated
       ENGINE: ${{ matrix.engine }}
       SUITE: profile
-      PAGE_DIAGNOSTIC: "1"
+      WORKDAY: "1"
       DB_ORDER: ${{ matrix.order }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -64,7 +64,19 @@ jobs:
           "$RUNNER_TEMP/client/bin/pip" install --require-hashes --only-binary=:all: -r push-bench/client/browser.txt
           echo "$RUNNER_TEMP/client/bin" >> "$GITHUB_PATH"
           echo "GITEA_BIN=$RUNNER_TEMP/gitea" >> "$GITHUB_ENV"
-      - name: Measure document loads and signed-in issue navigation
+      - name: Fetch pinned public source trees as data
+        run: |
+          set -euo pipefail
+          remote=https://github.com/git/git.git
+          dir="$RUNNER_TEMP/project.git"
+          git init --bare --quiet "$dir"
+          timeout 180 git -C "$dir" fetch --no-tags --depth=1 "$remote" refs/tags/v2.47.1
+          tip=$(git -C "$dir" rev-parse 'FETCH_HEAD^{commit}')
+          test "$tip" = 92999a42db1c5f43f330e4f2bca4026b5b81576f
+          git -C "$dir" update-ref refs/heads/main "$tip"
+          git -C "$dir" symbolic-ref HEAD refs/heads/main
+          git -C "$dir" ls-tree -r --name-only main -- builtin Documentation/RelNotes | wc -l
+      - name: Check private project work on both forges
         working-directory: push-bench
         run: |
           set -euo pipefail

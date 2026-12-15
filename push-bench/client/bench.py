@@ -503,6 +503,7 @@ def footprints(io):
 
 class DatabaseIo:
     def __init__(self, work, url):
+        self.expected_repos = 9
         self.counter = work / "db-io.bin"
         self.server_log = work / "server.log"
         self.url = url
@@ -555,15 +556,15 @@ class DatabaseIo:
                     return 1, ""
                 return 0, "|".join(fields[:3])
         result = queue_sample(query)
-        if self.index[1] != 9 or not all(type(v) is int and 0 <= v <= 9 for v in self.index):
+        if self.index[1] != self.expected_repos or not all(type(v) is int and 0 <= v <= self.expected_repos for v in self.index):
             raise BenchError("unexpected repository inventory")
         tips, ordinary, failed = self.fanout
-        if not (0 <= tips <= 9 and 0 <= ordinary <= 10000 and failed >= 0):
+        if not (0 <= tips <= self.expected_repos and 0 <= ordinary <= 10000 and failed >= 0):
             raise BenchError("invalid notification inventory")
         return result
 
     def unfinished(self):
-        return self.index != [0, 9, 0, 0] or any(self.fanout[:2])
+        return self.index != [0, self.expected_repos, 0, 0] or any(self.fanout[:2])
 
     def difference(self, before, after):
         start, old_syncs, old_wait, log_start = before

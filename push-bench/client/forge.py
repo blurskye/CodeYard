@@ -687,6 +687,12 @@ def main():
                 try:
                     data["browser"] = browser.version
                     pages = [login(browser, fixture, user) for user in fixture.accounts]
+                    if os.environ.get("WORKDAY") == "1":
+                        from workday import measure
+                        measure(browser, pages, fixture, io, run, sys.modules[__name__])
+                        assert audit_tips(io, fixture, tips) == data["initial_tips"]
+                        stage("complete")
+                        return 0
                     if os.environ.get("PAGE_DIAGNOSTIC") == "1":
                         from pages import measure
                         stage("issue-fixture")

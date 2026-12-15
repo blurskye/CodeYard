@@ -18,7 +18,7 @@ import bench
 class User(bench.Account):
     def rest(self, base, method, path, data=None, expected=(200,)):
         if method == "PUT" and "/collaborators/" in path:
-            data = {"permission": "write"}
+            data = {"permission": {"pull": "read", "push": "write"}[data["permission"]]}
         code, text = bench.request(bench.local_opener(), base, "/api/v1" + path, method=method,
                                   headers={"Authorization": "token " + self.token,
                                            "Content-Type": "application/json"},
