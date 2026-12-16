@@ -634,6 +634,11 @@ class Profile:
         # Fixed labels only. Keep query contents, parameters and credentials
         # inside the disposable database. Tags can overlap; totals count once.
         tags = {
+            "direct_grant": "k.public_key as key, k.key_type, k.fingerprint",
+            "org_roles": "organization_role_assignments", "fork_source": "private_fork_source_access",
+            "git_key": "ssh_keys", "classic": "personal_access_tokens",
+            "member": "org_memberships", "owner": "owner_org_id", "rules": "rulesets",
+            "publication": "ref_publication", "protection": "branch_protection",
             "projects": "project_items", "readable_ids": "select r.id from repositories r left join viewer",
             "viewer": "viewer as materialized", "source_item": "source as (",
             "native": "as native_session", "candidate": "candidate as materialized",

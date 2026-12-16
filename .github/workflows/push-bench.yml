@@ -1,7 +1,7 @@
-name: Track PostgreSQL connection turnover during signed-in navigation
+name: Measure private project pushes and issue updates by owner type
 on:
   push:
-    branches: [codeyard-workday-sessions]
+    branches: [codeyard-workday-writers]
 
 permissions:
   contents: read
@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         order: [forward, reverse]
-        engine: [postgres]
+        engine: [sqlite, postgres]
         first: [http]
     env:
       PG_MAJOR: "19"

@@ -32,41 +32,30 @@ task even when a direct URL still works. Never assign it a time.
   placement changes and sustained load separately; these projects use local
   sessions on one host. This workload cannot qualify a release.
 
-## Step diagnostics
+## One writer at a time
 
-After the normal readback and before revoking the reader, repeat the settled
-two-click task six times per role. Follow each with a REST read as that same
-viewer. Bracket home, list, detail and API separately. Verify the same title,
-description, identity and destination. Keep both orders and engines. Use
-only the original binaries, browser assets, settings and database policies.
+After all the checks above, measure the same two private projects separately.
+The [paired pushes](https://github.com/blurskye/CodeYard/blob/2ad153c8a4abf4d20e5ab9afad864d74c3bb1be3/push-bench/WRITES.md)
+finished later for Codeyard's organization writer in every burst. Does that
+difference persist without another client writing or browsing? How much
+planning and execution does PostgreSQL record during each operation?
 
-These extra passes are **diagnostics only**. Observing the server, resetting
-PostgreSQL counters and reading the results between clicks perturbs timing.
-Intervals include background work, subrequests and driver overhead. Browser
-timings are Chrome request start to response headers and end; unavailable
-fields remain missing. Process CPU is estimated from procfs ticks. Counters
-cover all top-level SQL for the disposable database; planning and execution
-are sums, not a critical path. Report the busiest statement families by ID
-and fixed markers. No query text, parameters or private content is exported.
-Use the [uninterrupted control](https://github.com/blurskye/CodeYard/actions/runs/49610751716)
-for the end-to-end comparison and drain check.
-
-## PostgreSQL connection lifetimes
-
-Repeat the step diagnostic on PostgreSQL in both orders. Keep the two original
-servers, fixtures, pool settings, browser scripts and requests. Use the existing
-monitor statements to record a client census before and after each interval,
-including the gaps between clicks. Count connections by PID and backend start
-time. Also retain database-wide session starts and abnormal exits and full
-counts for selected statement families, even outside the top 48. The observer
-connects to a different database. No SQL, credential, client address, username
-or application payload is included in the census.
-
-Test the fixed-session explanation: if the personal repository page uses one
-retained statement per connection and switches to generic plans after five
-custom calls, how much of the observed planning could cold sessions explain?
-Compare consecutive snapshots, losses per event and timing between contractions.
-Keep the direct lookup and transaction deadline setter as controls. Statistics
-can lag and sessions may come and go between samples. This cannot distinguish
-reaping from other causes of disconnection or prove an individual statement
-was evicted. These instrumented intervals do not grade end-to-end speed.
+* Eight turns, the same new Git commit per project each turn. Push over
+  HTTP, drain, create an issue, read it as the author, then drain again.
+  Reverse the first project for each issue body size in the second half.
+  Mirror the order between runs. Verify full issue bodies, authors, the
+  234-entry ledger, both fetched histories, connectivity and final tips.
+* Record Git and REST client durations within separate observer brackets.
+  Preserve both orders and both databases. Compare within job and turn.
+  Report each project and operation, including tails and failures. Treat
+  the first turn separately; these projects and servers are already warm.
+* PostgreSQL 19: reset and read top-level counters for the disposable
+  application database from a different database. Record totals, the top
+  48 families by combined planning and execution, and backend censuses.
+  Export fixed tags and counts only. The same timings on SQLite have
+  process observations but no statement counters.
+* A bracket includes background work and the observer perturbs cadence.
+  Planning and execution are sums, not portions of a single request clock.
+  The owner accounts and projects differ. The extra operations use the
+  owners after collaborator removal. Keep them separate from the ordinary
+  private-project workflow and from sustained throughput measurements.

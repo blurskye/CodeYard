@@ -87,26 +87,35 @@ def create_projects(f, upstream):
     return repos, grant
 
 
-def issue(f, repo, author, reader, number):
+def issue(f, repo, author, reader, number, profile=None, prefix=""):
     title = f"Check migration step {number} in {repo.split('/')[1]}"
     body = (f"Revision note {number} for the command migration.\n\n"
             "- [x] Read release notes\n- [ ] Test the change\n\n"
             "```text\n- [ ] example, not a task\n```\n\n"
             + "Confirm that older clients can read the new layout.\n" * [0, 6, 53, 190][number % 4]).rstrip()
     path = f"/repos/{repo}/issues"
+    if profile:
+        profile.start(prefix + "create")
     start = monotonic_ns()
     _, saved = author.rest(f.base, "POST", path, {"title": title, "body": body}, (201,))
     written = monotonic_ns()
+    if profile:
+        profile.end()
+        profile.start(prefix + "read")
+    read_start = monotonic_ns() if profile else written
     assert saved["number"] == number and saved["title"] == title
     _, seen = reader.rest(f.base, "GET", f"{path}/{number}")
     assert seen["id"] == saved["id"] and seen["title"] == title and seen["body"] == body
     assert seen["user"]["login"] == author.name
-    return title, written-start, monotonic_ns()-written
+    read = monotonic_ns() - read_start
+    if profile:
+        profile.end()
+    return title, written-start, read
 
 
-def observe(page, home, number, title, upstream, mode, profile=None, prefix=""):
+def observe(page, home, number, title, upstream, mode):
     start = monotonic_ns()
-    result = interaction(page, home, home + "/issues", title, mode, upstream, number, profile, prefix)
+    result = interaction(page, home, home + "/issues", title, mode, upstream, number)
     if result["path"] == "hidden-menu":
         assert upstream and mode == "nojs"
         # A direct visit checks content, but is never counted as a successful click.
@@ -115,8 +124,6 @@ def observe(page, home, number, title, upstream, mode, profile=None, prefix=""):
     target = home + "/issues/" + str(number)
     link = page.get_by_role("link", name=title, exact=True).first
     assert urljoin(page.url, link.get_attribute("href")) == target
-    if profile:
-        profile.start(prefix + "detail")
     detail = monotonic_ns()
     with page.expect_response(lambda r: r.url == target and
                               (r.request.is_navigation_request() or
@@ -131,8 +138,6 @@ def observe(page, home, number, title, upstream, mode, profile=None, prefix=""):
     assert page.url == target
     visible = monotonic_ns()
     assert paragraph.inner_text().strip() == marker
-    if profile:
-        profile.navigation(pending.value)
     # Record what the old first-match locator selected outside the timed interval.
     matches = page.get_by_text(marker, exact=False)
     result["matches"] = matches.count()
@@ -218,7 +223,8 @@ def measure(browser, pages, f, io, run, forge, pid):
 
     def publish(index, commit, barrier):
         path, remote, ref, env = clients[index]
-        barrier.wait(timeout=20)
+        if barrier is not None:
+            barrier.wait(timeout=20)
         start = monotonic_ns()
         bench.require(bench.git("-C", path, "push", "-q", remote, f"{commit}:{ref}",
                                 env=env, timeout=90), "maintainer push")
@@ -251,28 +257,6 @@ def measure(browser, pages, f, io, run, forge, pid):
                 number = START + {"repeat": 0, "edit": turn+1, "readback": 4}[phase]
                 for role, index, _ in roles:
                     visit(tabs[role], role, index, "settled", phase, number)
-        # Extra diagnostic passes after the original readback. Reset and read counters
-        # between steps, so these timings must never be used for the two-click grade.
-        forge.stage("step-diagnostics")
-        profile = forge.Profile(pid, io)
-        for turn in range(6):
-            for role, index, account in roles:
-                prefix = f"{turn}/{role}/"
-                page = tabs[role]
-                home = f.base + "/" + repos[index]
-                number = START + 4
-                profile.start(prefix + "home")
-                checked = observe(page, home, number, titles[index], forge.upstream, "settled",
-                                  profile, prefix)
-                assert checked["path"] == ("document" if forge.upstream else "model")
-                profile.start(prefix + "api")
-                _, seen = f.accounts[account].rest(f.base, "GET", f"/repos/{repos[index]}/issues/{number}")
-                profile.end()
-                assert seen["number"] == number and seen["title"] == titles[index]
-                assert seen["body"].splitlines()[0] == f"Revision note {number} for the command migration."
-                assert seen["user"]["login"] == f.accounts[index].name
-            forge.checkpoint()
-
         forge.stage("revoke")
         f.accounts[1].rest(f.base, "DELETE", grant, expected=(204,))
         reader = tabs["reader"]
@@ -299,4 +283,44 @@ def measure(browser, pages, f, io, run, forge, pid):
     results["final"] = [forge.verify(client, anchors[i], histories[i], f.work)
                         for i, client in enumerate(clients)]
     assert len(results["operations"]) == 218 and len(results["tasks"]) == 46
+    assert not forge.data["browser_503"] and not forge.data["document_failures"]
+
+    # Keep the interactive bursts intact. Observe one writer at a time only
+    # after verifying both histories, the issue ledger and the revoked reader.
+    forge.stage("writer-diagnostics")
+    profile = forge.Profile(pid, io)
+    writers = results["writers"] = dict(receipts=[], drains=[])
+
+    def drain():
+        start = monotonic_ns()
+        result = forge.settle(io, run)
+        writers["drains"].append([monotonic_ns() - start, result])
+
+    # Each of the four body sizes has each owner first exactly once.
+    order = (0, 1, 1, 0, 1, 0, 0, 1)
+    if os.environ["DB_ORDER"] == "reverse":
+        order = reversed(order)
+    for turn, first in enumerate(order):
+        for i in (first, 1 - first):
+            owner = f.accounts[i]
+            prefix = f"{turn}/{'personal' if i else 'organization'}/"
+            commit = revision(clients[i][0], 17 + turn)
+            profile.start(prefix + "push")
+            _, start, end = publish(i, commit, None)
+            profile.end()
+            histories[i].append((commit, True, end-start))
+            drain()
+
+            number = START + 5 + turn
+            title, write, read = issue(f, repos[i], owner, owner, number, profile, prefix)
+            attempts[title] = True
+            writers["receipts"].append([turn, i, commit, end-start, number, write, read])
+            drain()
+            forge.checkpoint()
+
+    writers["ledger"] = forge.ledger(io, f.work, attempts)
+    assert writers["ledger"] == {"ack:once": 234}
+    writers["tips"] = [forge.verify(client, anchors[i], histories[i], f.work)
+                       for i, client in enumerate(clients)]
+    assert len(writers["receipts"]) == 16 and len(forge.data["profiles"]) == 48
     assert not forge.data["browser_503"] and not forge.data["document_failures"]
